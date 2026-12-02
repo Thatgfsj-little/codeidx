@@ -103,6 +103,7 @@ fn snapshot(conn: &Connection) -> rusqlite::Result<CallGraph> {
         if previous != Some(id) {
             let kind = match row.get_ref(6)?.as_str()? {
                 "call" => CallSiteKind::Call,
+                "indirect" => CallSiteKind::Indirect,
                 "callback" => CallSiteKind::Callback,
                 _ => CallSiteKind::Reference,
             };
@@ -195,13 +196,19 @@ pub(crate) fn replace_sites(
         for call in calls {
             let kind = match call.kind {
                 CallSiteKind::Call => "call",
+                CallSiteKind::Indirect => "indirect",
                 CallSiteKind::Callback => "callback",
                 CallSiteKind::Reference => "reference",
             };
+            let local_line;
             let (target, qualifier) = match &call.target {
                 CallTarget::Bare => ("bare", None),
                 CallTarget::Owner(owner) => ("owner", Some(owner.as_str())),
                 CallTarget::Module(module) => ("module", Some(module.as_str())),
+                CallTarget::LocalFunction(line) => {
+                    local_line = line.to_string();
+                    ("local_function", Some(local_line.as_str()))
+                }
                 CallTarget::Unresolved => ("unresolved", None),
             };
             insert(
@@ -233,7 +240,7 @@ pub(crate) fn rebuild_names(
          WHERE source_lang = ?1 AND name = ?2 AND target_kind <> 'unresolved'",
     )?;
     let mut defs = conn.prepare_cached(
-        "SELECT id, rel_path, kind, parent FROM symbols WHERE source_lang = ?1 AND name = ?2 AND kind IN ('fn', 'method')
+        "SELECT id, rel_path, kind, parent, start_line FROM symbols WHERE source_lang = ?1 AND name = ?2 AND kind IN ('fn', 'method')
          ORDER BY rel_path, start_line, end_line, parent, id",
     )?;
     let mut clear = conn.prepare_cached("DELETE FROM call_edges WHERE site_id = ?1")?;
@@ -253,6 +260,7 @@ pub(crate) fn rebuild_names(
                     path: row.get(1)?,
                     kind: row.get(2)?,
                     owner: row.get(3)?,
+                    start_line: row.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

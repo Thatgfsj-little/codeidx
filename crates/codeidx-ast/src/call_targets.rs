@@ -1,5 +1,7 @@
 //! Evidence for static call graph resolution; not a semantic type checker.
 
+use std::collections::HashMap;
+
 use tree_sitter::Node;
 
 use crate::calls::{field, first_named};
@@ -129,9 +131,125 @@ fn simple_type(ty: Node<'_>, text: &str) -> Option<String> {
     }
 }
 
+/// Only follow direct, immutable pointers to a function declared in the file's
+/// outer module. This is deliberately not Rust name resolution or data flow.
+pub(crate) struct RustPointers<'tree, 'src> {
+    root: Node<'tree>,
+    items: HashMap<&'src str, Option<Node<'tree>>>,
+}
+
+impl<'tree, 'src> RustPointers<'tree, 'src> {
+    pub(crate) fn new(root: Node<'tree>, text: &'src str) -> Self {
+        let mut items = HashMap::new();
+        let mut cursor = root.walk();
+        for item in root.named_children(&mut cursor) {
+            if let Some(name) = value_item_name(item, text) {
+                items
+                    .entry(name)
+                    .and_modify(|node| *node = None)
+                    .or_insert(Some(item));
+            }
+        }
+        Self { root, items }
+    }
+
+    pub(crate) fn resolve(&self, token: Node<'tree>, text: &str) -> Option<Node<'tree>> {
+        if token.kind() != "identifier" || self.items.is_empty() {
+            return None;
+        }
+        let name = source(token, text)?;
+        let binding = match rust_binding_node(token, text) {
+            Some(binding) if binding.kind() == "let_declaration" => binding,
+            Some(_) => return None,
+            None => self.items.get(name).copied().flatten()?,
+        };
+        if !matches!(
+            binding.kind(),
+            "let_declaration" | "const_item" | "static_item"
+        ) || binding.has_error()
+            || field(binding, &["alternative"]).is_some()
+            || named_child(binding, "mutable_specifier")
+            || binding
+                .prev_named_sibling()
+                .is_some_and(|s| s.kind() == "attribute_item")
+        {
+            return None;
+        }
+        if binding.kind() == "let_declaration"
+            && !field(binding, &["pattern"]).is_some_and(|p| p.kind() == "identifier")
+        {
+            return None;
+        }
+        let ty = field(binding, &["type"])?;
+        if ty.kind() != "function_type" || field(ty, &["trait"]).is_some() {
+            return None;
+        }
+        let value = field(binding, &["value"])?;
+        if value.kind() != "identifier" || rust_binding_node(value, text).is_some() {
+            return None;
+        }
+        let target = source(value, text)?;
+        let function = self.items.get(target).copied().flatten()?;
+        if function.kind() != "function_item" || function.has_error() {
+            return None;
+        }
+        // Block-local items and imports have scope throughout the block, not
+        // only after their declaration. Never borrow a binding from a different module.
+        for (site, name) in [(token, name), (value, target)] {
+            for scope in ancestors(site) {
+                if matches!(scope.kind(), "mod_item" | "impl_item" | "trait_item") {
+                    return None;
+                }
+                if scope.kind() == "block" {
+                    let mut cursor = scope.walk();
+                    if scope.named_children(&mut cursor).any(|item| {
+                        item.kind() == "use_declaration"
+                            || value_item_name(item, text) == Some(name)
+                    }) {
+                        return None;
+                    }
+                }
+                if scope == self.root {
+                    break;
+                }
+            }
+        }
+        Some(function)
+    }
+}
+
+fn value_item_name<'src>(node: Node<'_>, text: &'src str) -> Option<&'src str> {
+    if matches!(
+        node.kind(),
+        "function_item" | "const_item" | "static_item" | "struct_item"
+    ) {
+        source(field(node, &["name"])?, text)
+    } else {
+        None
+    }
+}
+
+fn named_child(node: Node<'_>, kind: &str) -> bool {
+    let mut cursor = node.walk();
+    let found = node
+        .named_children(&mut cursor)
+        .any(|child| child.kind() == kind);
+    found
+}
+
 /// Some(None) marks an untyped binding. Never skip a nearer shadowing binding
 /// to infer the type of an outer parameter.
 fn rust_binding(token: Node<'_>, text: &str) -> Option<Option<String>> {
+    let binding = rust_binding_node(token, text)?;
+    Some(
+        field(binding, &["pattern"])
+            .filter(|pattern| pattern.kind() == "identifier")
+            .and_then(|_| field(binding, &["type"]))
+            .and_then(|ty| rust_type(ty, token, text)),
+    )
+}
+
+fn rust_binding_node<'tree>(token: Node<'tree>, text: &str) -> Option<Node<'tree>> {
     let name = source(token, text)?;
     let mut child = token;
     for node in ancestors(token) {
@@ -139,8 +257,8 @@ fn rust_binding(token: Node<'_>, text: &str) -> Option<Option<String>> {
             let mut prev = child.prev_named_sibling();
             while let Some(binding) = prev {
                 if binding.kind() == "let_declaration" {
-                    if let Some(found) = binding_type(binding, name, token, text) {
-                        return Some(found);
+                    if binds(binding, name, text) {
+                        return Some(binding);
                     }
                 }
                 prev = binding.prev_named_sibling();
@@ -150,11 +268,10 @@ fn rust_binding(token: Node<'_>, text: &str) -> Option<Option<String>> {
             if let Some(params) = field(node, &["parameters"]) {
                 let mut cursor = params.walk();
                 for param in params.named_children(&mut cursor) {
-                    if let Some(found) = binding_type(param, name, token, text) {
-                        return Some(found);
-                    }
-                    if param.kind() != "parameter" && contains_ident(param, name, text) {
-                        return Some(None);
+                    if binds(param, name, text)
+                        || (param.kind() != "parameter" && contains_ident(param, name, text))
+                    {
+                        return Some(param);
                     }
                 }
             }
@@ -165,31 +282,22 @@ fn rust_binding(token: Node<'_>, text: &str) -> Option<Option<String>> {
         if matches!(node.kind(), "match_arm" | "for_expression")
             && field(node, &["pattern"]).is_some_and(|p| contains_ident(p, name, text))
         {
-            return Some(None);
+            return Some(node);
         }
         if matches!(node.kind(), "if_expression" | "while_expression")
-            && field(node, &["condition"])
-                .is_some_and(|p| p.kind() == "let_condition" && contains_ident(p, name, text))
+            && field(node, &["condition"]).is_some_and(|p| {
+                matches!(p.kind(), "let_condition" | "let_chain") && contains_ident(p, name, text)
+            })
         {
-            return Some(None);
+            return Some(node);
         }
         child = node;
     }
     None
 }
 
-fn binding_type(
-    binding: Node<'_>,
-    name: &str,
-    site: Node<'_>,
-    text: &str,
-) -> Option<Option<String>> {
-    let pattern = field(binding, &["pattern"])?;
-    if pattern.kind() == "identifier" && source(pattern, text) == Some(name) {
-        Some(field(binding, &["type"]).and_then(|ty| rust_type(ty, site, text)))
-    } else {
-        contains_ident(pattern, name, text).then_some(None)
-    }
+fn binds(binding: Node<'_>, name: &str, text: &str) -> bool {
+    field(binding, &["pattern"]).is_some_and(|pattern| contains_ident(pattern, name, text))
 }
 
 fn contains_ident(root: Node<'_>, name: &str, text: &str) -> bool {

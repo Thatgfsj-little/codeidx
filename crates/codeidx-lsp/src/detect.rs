@@ -33,8 +33,6 @@ pub(crate) fn language_id(lang: Lang) -> &'static str {
         Lang::Java => "java",
         Lang::C => "c",
         Lang::Cpp => "cpp",
-        // 扩展语言包交付（teammates c/a/d）时补真实 languageId；
-        // 交付前 lsp 路径不可达（detect_lang 未映射扩展名）。
         Lang::Dart => "dart",
         Lang::Kotlin => "kotlin",
         Lang::CSharp => "csharp",
@@ -60,8 +58,6 @@ static SERVER_GO: [ServerSpec; 1] = [ServerSpec::new("gopls", &[])];
 static SERVER_JAVA: [ServerSpec; 1] = [ServerSpec::new("jdtls", &[])];
 static SERVER_C: [ServerSpec; 1] = [ServerSpec::new("clangd", &[])];
 
-/// 占位空表：扩展语言包交付前的探测表（交付时替换为真实候选）。
-static SERVER_NONE: [ServerSpec; 0] = [];
 static SERVER_DART: [ServerSpec; 1] = [ServerSpec::new("dart", &["language-server"])];
 
 /// 探测表：按候选顺序取第一个 PATH 命中的二进制。
@@ -73,26 +69,26 @@ pub(crate) fn server_candidates(lang: Lang) -> &'static [ServerSpec] {
         Lang::Go => &SERVER_GO,
         Lang::Java => &SERVER_JAVA,
         Lang::C | Lang::Cpp => &SERVER_C,
-        // 扩展语言的服务器探测表由语言包任务交付时补（c: dart /
-        // a: csharp,php / d: kotlin；html 无 LSP 恒空表）；交付前 lsp
-        // 路径不可达。dart 的真实探测名 dart language-server。
         Lang::Dart => &SERVER_DART,
-        Lang::Kotlin => &SERVER_NONE,
-        Lang::CSharp => &SERVER_NONE,
-        Lang::Php => &SERVER_NONE,
-        Lang::Html => &SERVER_NONE,
+        Lang::Kotlin | Lang::CSharp | Lang::Php | Lang::Html => &[],
     }
 }
 
-/// 按 PATH 探测语言服务器；找不到时返回契约错误文案
-/// `language server for <lang> not found on PATH`。
+/// 按 PATH 探测已接入的语言服务器；区分无候选与有候选但找不到。
 pub(crate) fn detect_server(lang: Lang) -> Result<(&'static ServerSpec, PathBuf), LspError> {
+    let candidates = server_candidates(lang);
+    if candidates.is_empty() {
+        return Err(LspError(format!(
+            "LSP is not configured for {} in codeidx: no language server candidates",
+            language_id(lang)
+        )));
+    }
     if let Some(path) = env::var_os("PATH") {
         #[cfg(windows)]
         let extensions = env::var("PATHEXT").ok();
         #[cfg(not(windows))]
         let extensions: Option<String> = None;
-        for spec in server_candidates(lang) {
+        for spec in candidates {
             if let Some(program) = resolve_on_path(spec.name, &path, extensions.as_deref()) {
                 return Ok((spec, program));
             }

@@ -181,6 +181,84 @@ pub fn no_definition() {
 }
 
 #[tokio::test]
+async fn rust_function_pointer_bindings_are_traced_at_invocation() {
+    let fixture = Fixture::create();
+    let root = &fixture.0;
+    fs::write(
+        root.join("entry.rs"),
+        r#"fn registered_callback() -> u32 { 42 }
+const CALLBACK: fn() -> u32 = registered_callback;
+static STATIC_CALLBACK: fn() -> u32 = registered_callback;
+const UNUSED: fn() -> u32 = registered_callback;
+pub fn production() -> u32 { CALLBACK() }
+pub fn via_static() -> u32 { STATIC_CALLBACK() }
+pub fn via_local() -> u32 {
+    let callback: fn() -> u32 = registered_callback;
+    callback()
+}
+pub fn shadowed(CALLBACK: fn() -> u32) -> u32 { CALLBACK() }
+pub fn local_item() -> u32 {
+    const CALLBACK: fn() -> u32 = other;
+    CALLBACK()
+}
+pub fn mutable() -> u32 {
+    let mut callback: fn() -> u32 = registered_callback;
+    callback = other;
+    callback()
+}
+pub fn shadowed_initializer(registered_callback: fn() -> u32) -> u32 {
+    let callback: fn() -> u32 = registered_callback;
+    callback()
+}
+mod nested {
+    fn other() -> u32 { 1 }
+    const CALLBACK: fn() -> u32 = other;
+    pub fn nested_call() -> u32 { CALLBACK() }
+    pub fn registered_callback() -> u32 { 0 }
+}
+fn other() -> u32 { 0 }
+"#,
+    )
+    .unwrap();
+    let pm = ProjectManager::new();
+    pm.mount_with_auto_sync(root, false, false).unwrap();
+    let trace = |symbol: &str, line, direction| {
+        trace_calls(
+            &pm,
+            None,
+            root.to_str().unwrap(),
+            TraceOptions {
+                from: Some(TraceLocation {
+                    file: "entry.rs".into(),
+                    line,
+                    symbol: symbol.into(),
+                }),
+                direction,
+                max_depth: 1,
+                ..Default::default()
+            },
+        )
+    };
+    let up = trace("registered_callback", 1, TraceDirection::Up)
+        .await
+        .unwrap();
+    let children = &up.roots[0].children;
+    let callers = children
+        .iter()
+        .map(|n| n.location.symbol.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(callers, ["production", "via_static", "via_local"], "{up:?}");
+    assert!(children.iter().all(|n| n.inferred && !n.callback));
+    let down = trace("production", 5, TraceDirection::Down).await.unwrap();
+    assert_eq!(down.roots[0].children.len(), 1, "{down:?}");
+    assert_eq!(
+        down.roots[0].children[0].location.symbol,
+        "registered_callback"
+    );
+    assert_eq!(down.roots[0].children[0].location.line, 1);
+}
+
+#[tokio::test]
 async fn directions_cycles_continuation_and_degradation() {
     let f = Fixture::create();
     let pm = ProjectManager::new();

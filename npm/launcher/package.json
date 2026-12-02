@@ -17,7 +17,9 @@
   },
   "optionalDependencies": {
     "@thatgfsj/codeidx-linux-x64": "0.1.0",
-    "@thatgfsj/codeidx-win32-x64": "0.1.0"
+    "@thatgfsj/codeidx-win32-x64": "0.1.0",
+    "@thatgfsj/codeidx-darwin-arm64": "0.1.0",
+    "@thatgfsj/codeidx-darwin-x64": "0.1.0"
   },
   "files": [
     "bin"

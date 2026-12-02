@@ -14,7 +14,7 @@ pub(crate) fn compact(report: &TraceReport) -> String {
     };
     let cut = &report.truncated;
     let mut text = format!(
-        "flow roots={} dir={} depth<={} nodes={} edges={} lsp={}/{} degraded={} skipped={} cut_roots={} cut_depth={} cut_nodes={} cut_budget={} cut_candidates={}\n",
+        "flow roots={} dir={} depth<={} nodes={} edges={} lsp={}/{} degraded={} skipped={} cut_roots={} cut_depth={} cut_nodes={} cut_budget={} cut_candidates={} coverage=partial zero_edges_not_unused\n",
         report.roots.len(), direction, report.max_depth, report.nodes, report.edges,
         report.lsp_refined, report.lsp_attempted, u8::from(report.lsp_degraded),
         report.skipped, cut.roots, cut.depth, cut.nodes, cut.budget, cut.candidates,

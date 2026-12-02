@@ -521,6 +521,28 @@ async fn rust_analyzer_end_to_end() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+#[tokio::test]
+async fn unconfigured_language_server_is_a_distinct_error() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bridge = LspBridge::new(300);
+    for (lang, name, file) in [
+        (Lang::Kotlin, "kotlin", "main.kt"),
+        (Lang::CSharp, "csharp", "Main.cs"),
+        (Lang::Php, "php", "main.php"),
+        (Lang::Html, "html", "index.html"),
+    ] {
+        let err = bridge
+            .definition(root, lang, file, 1, 0, "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("LSP is not configured for {name} in codeidx: no language server candidates")
+        );
+        assert!(bridge.active_lsps(root).is_empty());
+    }
+}
+
 /// F3.5 对型：未安装语言服务器 → 契约错误文案，不崩溃、不拉进程。
 #[tokio::test]
 async fn missing_language_server_is_a_clean_error() {
@@ -535,12 +557,7 @@ async fn missing_language_server_is_a_clean_error() {
         .definition(&root, Lang::Go, "main.go", 1, 0, "package main\n")
         .await
         .unwrap_err();
-    assert!(
-        err.0.contains("not found on PATH"),
-        "契约文案应含 not found on PATH，实测: {}",
-        err.0
-    );
-    assert!(err.0.contains("go"), "错误应点名语言，实测: {}", err.0);
+    assert_eq!(err.to_string(), "language server for go not found on PATH");
     assert!(bridge.active_lsps(&root).is_empty());
     let _ = fs::remove_dir_all(&root);
 }

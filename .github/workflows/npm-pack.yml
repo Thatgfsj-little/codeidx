@@ -9,10 +9,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-22.04
             platform: linux-x64
           - runner: windows-latest
             platform: win32-x64
+          - runner: macos-14
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-x64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -23,9 +27,20 @@ jobs:
         with:
           components: rust-analyzer
       - uses: Swatinem/rust-cache@v2
+      - run: node -e "if (process.platform + '-' + process.arch !== process.argv[1]) process.exit(1)" ${{ matrix.platform }}
       - run: cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
-      - name: Smoke test Linux binaries
+      - name: Verify Linux glibc requirements
         if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for bin in target/release/codeidx-{mcp,tui}; do
+            versions=$(readelf --version-info "$bin")
+            highest=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$versions" | sort -V | tail -1)
+            echo "$bin: $highest"
+            test "$(printf '%s\n' GLIBC_2.35 "$highest" | sort -V | tail -1)" = GLIBC_2.35
+          done
+      - name: Smoke test Unix binaries
+        if: runner.os != 'Windows'
         run: |
           node scripts/bb_callflow_self.mjs ./target/release/codeidx-mcp
           ./target/release/codeidx-tui --selftest
@@ -38,8 +53,16 @@ jobs:
           ./target/release/codeidx-tui.exe --selftest
       - run: node scripts/stage_npm.mjs ${{ matrix.platform }} target/release npm-stage
       - run: npm pack ./npm-stage/${{ matrix.platform }} --pack-destination npm-stage
-      - if: runner.os == 'Linux'
-        run: npm pack ./npm-stage/launcher --pack-destination npm-stage
+      - run: npm pack ./npm-stage/launcher --pack-destination npm-stage
+      - run: node scripts/smoke_npm.mjs npm-stage
+      - name: Keep only platform tarball in non-Linux artifacts
+        if: runner.os != 'Linux'
+        run: rm npm-stage/thatgfsj-codeidx-0.1.0.tgz
+      - name: Verify staged tarball metadata
+        if: runner.os == 'Linux'
+        run: node scripts/verify_npm_artifacts.mjs npm-stage
+      - if: runner.os != 'Linux'
+        run: node -e "const fs=require('node:fs');const p=process.platform+'-'+process.arch;const files=fs.readdirSync('npm-stage').filter(f=>f.endsWith('.tgz'));if(files.length!==1||!files[0].includes(p))process.exit(1)"
       - uses: actions/upload-artifact@v4
         with:
           name: npm-${{ matrix.platform }}

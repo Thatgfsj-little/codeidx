@@ -33,10 +33,36 @@ pub(crate) fn compact_repo_map(
     ranked: &[(RepoNode, f64)],
     focus_files: &[String],
     token_budget: usize,
+    path_prefix: Option<&str>,
+    max_depth: Option<usize>,
 ) -> (String, Value) {
-    let indexed_paths: HashSet<_> = ranked
+    let prefix = path_prefix
+        .map(|value| value.trim_matches('/'))
+        .filter(|value| !value.is_empty());
+    let eligible: Vec<_> = ranked
         .iter()
-        .map(|(node, _)| node.rel_path.as_str())
+        .enumerate()
+        .filter(|(_, (node, _))| {
+            let path = node.rel_path.as_str();
+            let under_prefix = prefix.is_none_or(|prefix| {
+                path == prefix
+                    || path
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            let scoped = prefix
+                .and_then(|prefix| {
+                    path.strip_prefix(prefix)
+                        .and_then(|tail| tail.strip_prefix('/').or((tail.is_empty()).then_some("")))
+                })
+                .unwrap_or(path);
+            let depth = scoped.matches('/').count();
+            under_prefix && max_depth.is_none_or(|limit| depth <= limit)
+        })
+        .collect();
+    let indexed_paths: HashSet<_> = eligible
+        .iter()
+        .map(|(_, (node, _))| node.rel_path.as_str())
         .collect();
     let focus_ignored: Vec<_> = focus_files
         .iter()
@@ -48,7 +74,7 @@ pub(crate) fn compact_repo_map(
     let mut groups: Vec<PathGroup<'_>> = Vec::new();
     let mut shown = 0;
     let mut body_bytes: usize = 0;
-    for (index, (node, _)) in ranked.iter().enumerate() {
+    for (index, (node, _)) in &eligible {
         let path = node.rel_path.as_str();
         let kind = format!("{:?}", node.kind).to_ascii_lowercase();
         let row = format!(" {} {kind} {}\n", node.start_line, single_line(&node.name));
@@ -78,13 +104,13 @@ pub(crate) fn compact_repo_map(
             start_line: node.start_line,
             kind,
             name: &node.name,
-            rank: index + 1,
+            rank: *index + 1,
         });
         body_bytes = next_bytes;
         shown += 1;
     }
 
-    let symbols = ranked.len();
+    let symbols = eligible.len();
     let truncated = symbols - shown;
     let used_tokens = body_bytes.div_ceil(BYTES_PER_TOKEN);
     let mut text = format!(
@@ -187,7 +213,7 @@ mod tests {
         let focus = ["indexed.rs".into(), "missing.rs".into()];
         let body = "z.rs:\n 1 fn high\n 3 fn third\na.rs:\n 2 fn second\n";
         let budget = body.len().div_ceil(BYTES_PER_TOKEN);
-        let (text, data) = compact_repo_map(&ranked, &focus, budget);
+        let (text, data) = compact_repo_map(&ranked, &focus, budget, None, None);
         assert!(text.contains(body));
         assert!(text.contains("# focus_files ignored: missing.rs\n"));
         assert!(!text.contains("indexed.rs"));
@@ -202,8 +228,21 @@ mod tests {
     }
 
     #[test]
+    fn path_prefix_and_depth_filter_keep_global_rank_order() {
+        let ranked = [
+            node("src/a.rs", 1, "root", 4.0),
+            node("src/nested/b.rs", 2, "nested", 3.0),
+            node("src2/c.rs", 3, "sibling", 2.0),
+        ];
+        let (_, data) = compact_repo_map(&ranked, &[], 100, Some("src"), Some(0));
+        assert_eq!(data["symbols"], 1);
+        assert_eq!(data["files"][0]["path"], "src/a.rs");
+        assert_eq!(data["files"][0]["symbols"][0]["rank"], 1);
+    }
+
+    #[test]
     fn empty_repo_map_still_reports_ignored_focus() {
-        let (text, data) = compact_repo_map(&[], &["missing.rs".into()], 0);
+        let (text, data) = compact_repo_map(&[], &["missing.rs".into()], 0, None, None);
         assert!(text.contains("symbols=0 shown=0"));
         assert!(text.contains("# focus_files ignored: missing.rs\n"));
         assert_eq!(data["focus_ignored"], json!(["missing.rs"]));

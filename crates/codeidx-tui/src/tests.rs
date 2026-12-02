@@ -202,6 +202,9 @@ fn render_dialogs() {
         start_line: 18,
         end_line: 23,
         code: "pub fn forge(label: &str) -> GoldConfig".into(),
+        truncated: false,
+        original_bytes: 37,
+        next_offset: None,
     });
     let text = ui::render_text(&app, 100, 30);
     assert!(text.contains("pub fn forge"), "symbol code missing");

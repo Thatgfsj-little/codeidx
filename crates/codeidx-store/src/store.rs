@@ -331,15 +331,14 @@ impl Store {
         tx.commit().map_err(sqlite_err)
     }
 
-    /// 精确读取符号完整代码块：chunk 表 rel_path+symbol 精确匹配首个命中；
-    /// `code` 为去掉注入上下文头后的完整文本；未命中返回 `Ok(None)`。
+    /// 精确读取符号完整代码块；未命中返回 `Ok(None)`，多重匹配返回歧义错误。
     pub fn read_symbol(&self, file: &str, name: &str) -> Result<Option<SymbolCode>, ToolError> {
         let conn = self.conn.lock().map_err(|_| poisoned())?;
         let mut stmt = conn
             .prepare(
                 "SELECT start_line, end_line, text FROM chunks
                  WHERE rel_path = ?1 AND symbol = ?2
-                 ORDER BY id ASC LIMIT 1",
+                 LIMIT 2",
             )
             .map_err(sqlite_err)?;
         let mut rows = stmt.query(params![file, name]).map_err(sqlite_err)?;
@@ -348,12 +347,22 @@ impl Store {
                 let start_line: u32 = row.get(0).map_err(sqlite_err)?;
                 let end_line: u32 = row.get(1).map_err(sqlite_err)?;
                 let text: String = row.get(2).map_err(sqlite_err)?;
+                if rows.next().map_err(sqlite_err)?.is_some() {
+                    return Err(ToolError::new(format!(
+                        "ambiguous symbol: {name:?} matches multiple definitions in {file:?}"
+                    )));
+                }
+                let code = tokens::strip_context_header(&text);
+                let original_bytes = code.len();
                 Ok(Some(SymbolCode {
                     file: file.to_string(),
                     name: name.to_string(),
                     start_line,
                     end_line,
-                    code: tokens::strip_context_header(&text),
+                    code,
+                    truncated: false,
+                    original_bytes,
+                    next_offset: None,
                 }))
             }
             None => Ok(None),

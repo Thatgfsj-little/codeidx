@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const [platform, binaries, dest] = process.argv.slice(2);
-if (!['linux-x64', 'win32-x64'].includes(platform) || !binaries || !dest) {
-  throw Error('usage: node scripts/stage_npm.mjs <linux-x64|win32-x64> <native-bin-dir> <new-stage-dir>');
+if (!platform || !binaries || !dest) {
+  throw Error('usage: node scripts/stage_npm.mjs <platform> <native-bin-dir> <new-stage-dir>');
 }
 const [os, cpu] = platform.split('-');
 const release = JSON.parse(readFileSync(join(root, 'npm/launcher/package.json'), 'utf8'));
 const target = '@thatgfsj/codeidx-' + platform;
+if (!Object.hasOwn(release.optionalDependencies, target)) throw Error('unsupported platform ' + platform);
 if (release.optionalDependencies[target] !== release.version) throw Error('platform package version drift');
 const out = resolve(dest);
 mkdirSync(out);

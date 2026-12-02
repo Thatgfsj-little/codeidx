@@ -266,6 +266,9 @@ fn read_trace_symbol(
             start_line: chunk.start_line,
             end_line: chunk.end_line,
             code: code.to_owned(),
+            truncated: false,
+            original_bytes: code.len(),
+            next_offset: None,
         })
     })
 }

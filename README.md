@@ -31,13 +31,13 @@ Codeidx 用 Rust 为项目建立索引。你可以找出跨文件的相关符号
 
 ## 快速开始
 
-Linux x64 和 Windows x64 有预编译包，通过 npm 安装：
+已有 Linux x64 和 Windows x64 npm 包。当前发布的 Linux 包需要 glibc 2.39（Ubuntu 24.04）；此轮拟将发布构建基线降至 Ubuntu 22.04，并新增 macOS arm64/x64 包，需待四平台原生 CI 冒烟验收后再作为支持平台发布：
 
 ```sh
 npm install -g @thatgfsj/codeidx@0.1.0
 ```
 
-安装后 `codeidx-mcp` 与 `codeidx-tui` 已在 `PATH` 上。npm 包使用 Node.js 启动器，需要 Node.js 20 或更高版本。Linux 包依赖 glibc 2.39（Ubuntu 24.04 及更新发行版的运行环境），Windows 包为 x64 MSVC 构建。其他平台或没有 Node.js 时从源码构建。
+安装后 `codeidx-mcp` 与 `codeidx-tui` 已在 `PATH` 上。npm 包使用 Node.js 启动器，需要 Node.js 20 或更高版本。其他平台或没有 Node.js 时从源码构建。
 
 源码构建需要 [Rust stable](https://rustup.rs/) 与本机 C 编译、链接工具链，可能下载 ONNX Runtime。Windows 使用 Rust MSVC 工具链、C++ Build Tools 和 Windows SDK 10.0.19041 或更新版本。
 
@@ -80,6 +80,8 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 
 结果按文件分组，保留全局排名、行范围、分数和代码片段。正文位于 `content[0].text`，省略 `format` 时只返回 `compact` 正文。需要 JSON 或 Markdown 展示时，分别显式传 `format: "json"` 或 `format: "md"`。`tools/list` 一次返回全部 12 个工具。挂载后可直接调用任意查询工具。
 
+搜索结果是文本片段，可能包含注释；`symbol` 是块的归属，不证明本次查询命中了定义。请用文件大纲或 LSP 复核。`read_symbol` 遇到同一文件的同名定义会报歧义，不会任选一条。
+
 <details>
 <summary>工具一览</summary>
 
@@ -95,7 +97,7 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 
 </details>
 
-`trace_calls` 以指定函数或自动入口生成调用树。`direction` 支持 `down`、`up` 和 `both`，用节点的文件、行和符号作为 `from` 可继续展开。`unique` 和 `same_file` 表示静态候选，不是语义确认；`✓` 表示本地 LSP 确认了项目内定义。接收者无法确定时不会仅凭同名方法强行连边。`⇢` 表示调用点未解析到项目内定义，可能是外部依赖或动态调用。缺少 LSP 时仍可查询静态结果；发生精化回退时会在摘要中标明。
+`trace_calls` 以指定函数或自动入口生成调用树。`direction` 支持 `down`、`up` 和 `both`，用节点的文件、行和符号作为 `from` 可继续展开。`unique` 和 `same_file` 表示静态候选，不是语义确认；`✓` 表示本地 LSP 确认了项目内定义。接收者无法确定时不会仅凭同名方法强行连边。`⇢` 表示调用点未解析到项目内定义，可能是外部依赖或动态调用。缺少 LSP 时仍可查询静态结果；发生精化回退时会在摘要中标明。调用图不是完整的引用分析，零条入边不代表可删除；应复核函数指针、测试、外部 API 和条件编译。语言尚未接入 LSP 时会明确报告未配置，但不影响该语言的基础文本索引。
 
 <a name="terminal"></a>
 
@@ -125,13 +127,13 @@ src/main.rs    7–12  main
 
 在同一匿名仓库中关闭向量索引，单次挂载用时 **399 ms**，索引了 **187 个文件、4,821 个符号**。表中只统计 MCP 正文，以 `o200k_base` 实际分词。
 
-| 场景 | 旧版 | 当前紧凑格式 | 本地去重原型 |
+| 场景 | 旧版 | 当前紧凑格式 |
 |---|---:|---:|---:|
-| RepoMap，两版均返回 3,847 个符号 | 47,076 | **24,360（省 48.3%）** | — |
-| 单文件大纲，两版均返回 47 个符号 | 923 | **723（省 21.7%）** | — |
-| 7 次关键词搜索，共 160 条命中 | 8,312 | **7,572（省 8.9%）** | **7,231（再省 4.5%）** |
+| RepoMap，两版均返回 3,847 个符号 | 47,076 | **24,360（省 48.3%）** |
+| 单文件大纲，两版均返回 47 个符号 | 923 | **723（省 21.7%）** |
+| 7 次关键词搜索，共 160 条命中 | 8,312 | **7,231（省 13.0%，仅为此前去重原型样本）** |
 
-原型在单次查询内复用同一文件中完全相同的代码行，并逐条验证片段可原样还原。其中一次查询从 913 降至 777 tokens，再省 14.9%。用 `cl100k_base` 复核时，搜索去重也额外节省约 4.5%。收益随查询和仓库变化。更多性能数据见[验收记录](docs/acceptance-log.md)。
+本轮在本地 release fork 与未修改基线间进行了三轮 MCP stdio 对比。数据集为 76 个 Rust 文件、约 19.1k 行，向量检索关闭；这是小型回归样本，不替代大仓吞吐、冷缓存或跨平台验收。样本中显式 `dedup_lines: true` 将搜索响应从 fork 默认的 1,360 bytes 降到 1,061 bytes（约少 22%）；路径前缀和深度筛选 RepoMap 输出约 15.9 KB。完整数据和误差范围见 [`docs/benchmark-local.md`](docs/benchmark-local.md)。
 
 <a name="languages"></a>
 
@@ -139,7 +141,7 @@ src/main.rs    7–12  main
 
 Tree-sitter 支持 Rust、Python、TypeScript、JavaScript、Go、Java、C、C++、C#、Kotlin、Dart、PHP 和 HTML。HTML 索引带显式 `id` 的元素。PHP 索引常见声明与静态可识别引用。
 
-LSP 根据本机 `PATH` 查找外部服务器。Rust、Python 和 Go 已做端到端验证。Linux 和 Windows MSVC 的 MCP 已通过原生运行检查。Windows 的交互式终端界面和 macOS 的运行验收仍待验证。构建细节见[兼容性说明](docs/COMPAT.md)。
+LSP 根据本机 `PATH` 查找外部服务器。Rust、Python 和 Go 已做端到端验证。Linux 和 Windows MSVC 的 MCP 已通过原生运行检查。Windows 的交互式终端界面和 macOS 的运行验收仍待验证；Ubuntu 22.04/npm 双 macOS 架构包处于本地实现及原生 CI 验收阶段，尚未发布。构建细节见[兼容性说明](docs/COMPAT.md)。
 
 ## 开发与验证
 

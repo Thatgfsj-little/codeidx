@@ -1,6 +1,6 @@
 # COMPAT — 跨平台兼容矩阵（静态审计 + 契约声明）
 
-> Linux 已实测。Windows MSVC 已在 [GitHub 原生 runner](https://github.com/Thatgfsj/codeidx/actions/runs/44938967016) 验证 MCP 构建、挂载、关键词搜索及 Rust 定义查询。Windows 的交互式 TUI 和 macOS 运行仍待验证。
+> 已发布 npm 二进制：Linux x64 当前在 Ubuntu 24.04 / glibc 2.39 构建；Windows MSVC 已在 [GitHub 原生 runner](https://github.com/Thatgfsj/codeidx/actions/runs/44938967016) 验证 MCP 构建、挂载、关键词搜索及 Rust 定义查询。Windows 的交互式 TUI 和 macOS 运行仍待验证。
 
 ## 1. 支持矩阵
 

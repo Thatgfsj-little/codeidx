@@ -84,9 +84,19 @@ pub fn get_repo_map(args: &Value) -> Result<ToolPayload, ToolError> {
             refs.extend(pf.refs.iter().cloned());
         }
         let focus = params.focus_files.clone().unwrap_or_default();
-        let budget = params.token_budget.unwrap_or(3000) as usize;
+        let budget = params
+            .max_tokens
+            .or(params.token_budget)
+            .unwrap_or(3500)
+            .clamp(1, 8000) as usize;
         let ranked = pagerank(&symbols, &refs, &focus);
-        let (text, json) = output_navigation::compact_repo_map(&ranked, &focus, budget);
+        let (text, json) = output_navigation::compact_repo_map(
+            &ranked,
+            &focus,
+            budget,
+            params.path_prefix.as_deref(),
+            params.max_depth.map(|depth| depth.min(64) as usize),
+        );
         Ok(format.render(&json, || text))
     })
 }
@@ -114,7 +124,27 @@ fn clamp_token_budget(raw: Option<u32>) -> usize {
 /// - symbol 缺省 "-" 占位（列不缺位）；
 /// - 逐数据行累计 (len+1)/4，超出 token_budget 即停止追加并
 ///   truncated_hits 计数（元信息行与列名行不计入预算）。
-fn hits_to_lines(hits: &[SearchHit], token_budget: usize) -> String {
+fn snippet_prefix(text: &str, lines: usize, bytes: usize) -> &str {
+    let mut end = text.len().min(bytes);
+    if let Some(newline) = text.as_bytes()[..end]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| (*b == b'\n').then_some(i))
+        .nth(lines - 1)
+    {
+        end = newline + 1;
+    }
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn page_next_offset(offset: usize, shown: usize, returned: usize, has_more: bool) -> Option<u32> {
+    (shown > 0 && (shown < returned || has_more) && offset + shown <= 1000)
+        .then_some((offset + shown) as u32)
+}
+fn hits_to_lines(hits: &[SearchHit], token_budget: usize) -> (String, usize) {
     let mut lines: Vec<String> = Vec::new();
     let mut chars = 0usize;
     let mut truncated_hits = 0usize;
@@ -135,7 +165,7 @@ fn hits_to_lines(hits: &[SearchHit], token_budget: usize) -> String {
     }
     let tokens = chars.div_ceil(4);
     let mut out = format!(
-        "# search hits={} truncated_hits={} tokens≈{}/budget={}\n",
+        "# search hits={} truncated_hits={} tokens≈{}/budget={} evidence=snippets_not_definitions\n",
         lines.len(),
         truncated_hits,
         tokens,
@@ -146,7 +176,7 @@ fn hits_to_lines(hits: &[SearchHit], token_budget: usize) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    out
+    (out, lines.len())
 }
 
 /// 降级原因（产物语义硬化）：mount 时已降级 → 持久化原因
@@ -183,11 +213,23 @@ pub fn search_code(args: &Value) -> Result<ToolPayload, ToolError> {
         } else {
             String::new()
         };
-        let results = match effective {
-            SearchMode::Keyword => ctx.store.search_keyword(&params.query, top_k),
-            SearchMode::Vector => ctx.store.search_vector(&params.query, top_k),
-            SearchMode::Hybrid => ctx.store.search_hybrid(&params.query, top_k),
+        let offset = params.offset.unwrap_or(0).min(1000) as usize;
+        let fetch = top_k.saturating_add(offset).saturating_add(1);
+        let fetched = match effective {
+            SearchMode::Keyword => ctx.store.search_keyword(&params.query, fetch),
+            SearchMode::Vector => ctx.store.search_vector(&params.query, fetch),
+            SearchMode::Hybrid => ctx.store.search_hybrid(&params.query, fetch),
         }?;
+        let has_more = fetched.len() > offset.saturating_add(top_k);
+        let mut results: Vec<_> = fetched.into_iter().skip(offset).take(top_k).collect();
+        let lines = params.max_snippet_lines.unwrap_or(3).clamp(1, 3) as usize;
+        let bytes = params.max_bytes.unwrap_or(1200).clamp(1, 8000) as usize;
+        let mut truncated_snippets = 0;
+        for hit in &mut results {
+            let end = snippet_prefix(&hit.snippet, lines, bytes).len();
+            truncated_snippets += usize::from(end < hit.snippet.len());
+            hit.snippet.truncate(end);
+        }
         // 候选块总数：parsed 缓存与 store 同步维护（mount/sync 一致性契约）。
         let total_candidates: u64 = ctx.parsed.values().map(|pf| pf.chunks.len() as u64).sum();
         // 紧凑行文本（产物紧凑化）：top_k 条数闸之后再过 token_budget 总量闸。
@@ -202,16 +244,24 @@ pub fn search_code(args: &Value) -> Result<ToolPayload, ToolError> {
                     degraded,
                     degraded_reason: &degraded_reason,
                     total_candidates,
+                    truncated_snippets,
+                    rank_offset: offset,
+                    next_offset: has_more.then_some(offset + results.len()),
+                    dedup_lines: params.dedup_lines.unwrap_or(false),
                 },
             )));
         }
+        let (results_text, shown) = hits_to_lines(&results, token_budget);
+        let next_offset = page_next_offset(offset, shown, results.len(), has_more);
         let report = SearchResult {
-            results: hits_to_lines(&results, token_budget),
+            results: results_text,
             mode: effective,
             elapsed_ms,
             degraded,
             degraded_reason,
             total_candidates,
+            truncated_snippets,
+            next_offset,
         };
         Ok(format.render(&report, String::new))
     })
@@ -244,15 +294,48 @@ pub fn read_symbol(args: &Value) -> Result<ToolPayload, ToolError> {
             .store
             .read_symbol(&params.file_path, &params.symbol_name)?
         {
-            Some(code) => Ok(format.render(&code, || {
-                format!(
-                    "{}:{}-{}\n{}",
-                    code.file.escape_debug(),
-                    code.start_line,
-                    code.end_line,
-                    code.code
-                )
-            })),
+            Some(mut code) => {
+                let lines = params.max_snippet_lines.unwrap_or(200).clamp(1, 2000) as usize;
+                let bytes = params.max_bytes.unwrap_or(12000).clamp(1, 64000) as usize;
+                let start = params.offset.unwrap_or(0) as usize;
+                if start > code.code.len() || !code.code.is_char_boundary(start) {
+                    return Err(ToolError::new(
+                        "offset must be within the symbol at a UTF-8 character boundary",
+                    ));
+                }
+                let page = snippet_prefix(&code.code[start..], lines, bytes);
+                if page.is_empty() && start < code.code.len() {
+                    return Err(ToolError::new(
+                        "max_bytes is too small for the next UTF-8 character",
+                    ));
+                }
+                let end = start + page.len();
+                code.start_line +=
+                    code.code[..start].bytes().filter(|b| *b == b'\n').count() as u32;
+                code.end_line = code.start_line + (page.lines().count() as u32).saturating_sub(1);
+                code.truncated = end < code.code.len();
+                code.original_bytes = code.code.len();
+                code.next_offset = code.truncated.then_some(end as u32);
+                code.code = page.to_owned();
+                Ok(format.render(&code, || {
+                    let suffix = if code.truncated {
+                        format!(
+                            " truncated=1 original_bytes={} next_offset={}",
+                            code.original_bytes,
+                            code.next_offset.expect("truncated page has a continuation")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}:{}-{}{suffix}\n{}",
+                        code.file.escape_debug(),
+                        code.start_line,
+                        code.end_line,
+                        code.code
+                    )
+                }))
+            }
             None => Err(ToolError::new(format!(
                 "symbol not found: {}",
                 params.symbol_name

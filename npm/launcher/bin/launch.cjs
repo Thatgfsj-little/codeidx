@@ -3,13 +3,13 @@ const { dirname, join } = require('node:path');
 module.exports = function launch(name) {
   const platform = process.platform + '-' + process.arch;
   const fail = message => { console.error(name + ': ' + message); process.exitCode = 1; };
-  if (!['linux-x64', 'win32-x64'].includes(platform)) {
+  const pkg = '@thatgfsj/codeidx-' + platform;
+  if (!Object.hasOwn(require('../package.json').optionalDependencies, pkg)) {
     return fail('unsupported platform ' + platform + '; build from https://github.com/Thatgfsj/codeidx');
   }
   if (process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime) {
     return fail('the Linux npm binary requires glibc; build from source for other environments');
   }
-  const pkg = '@thatgfsj/codeidx-' + platform;
   let manifest;
   try { manifest = require.resolve(pkg + '/package.json'); }
   catch { return fail('missing ' + pkg + '; reinstall with optional dependencies enabled'); }

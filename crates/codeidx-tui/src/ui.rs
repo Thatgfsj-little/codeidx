@@ -8,9 +8,9 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use codeidx_protocol::tools::{SearchMode, SymbolCode};
+use codeidx_protocol::tools::SearchMode;
 
-use crate::app::{App, Dialog, Ev, Focus, LspKind, Tab};
+use crate::app::{App, Dialog, Focus, Tab};
 
 #[path = "ui_call_tree.rs"]
 mod call_tree;
@@ -703,7 +703,3 @@ pub fn render_text(app: &App, width: u16, height: u16) -> String {
     }
     buf
 }
-
-/// 供类型断言使用的再导出（防止 unused import 误报）。
-#[allow(dead_code)]
-fn _ev_witness(_: Option<Ev>, _: Option<SymbolCode>, _: Option<LspKind>) {}

@@ -133,6 +133,15 @@ pub struct RepoMapParams {
     /// 输出 token 预算（默认 3000）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u32>,
+    /// 紧凑正文最大 token 数；优先于兼容旧字段 token_budget。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// 仅显示此项目内相对路径前缀（目录边界匹配）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// 最大相对路径目录深度；根目录文件为 0。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
 }
 
 /// search_code 参数。
@@ -152,6 +161,18 @@ pub struct SearchParams {
     /// 并列的总量闸，超预算的数据行被截断并计入 truncated_hits。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<u32>,
+    /// 单条命中片段最大行数（默认 3，上限 3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_snippet_lines: Option<u32>,
+    /// 单条命中片段最大 UTF-8 字节数（默认 1200，上限 8000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    /// 是否在紧凑文本中引用同文件的重复行（默认关闭）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_lines: Option<bool>,
+    /// 分页偏移（按命中数，最大 1000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// get_file_outline 参数。
@@ -172,6 +193,15 @@ pub struct ReadSymbolParams {
     pub file_path: String,
     /// 符号名。
     pub symbol_name: String,
+    /// 返回实现的最大行数（默认 200，上限 2000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_snippet_lines: Option<u32>,
+    /// 返回实现的最大 UTF-8 字节数（默认 12000，上限 64000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+    /// 分页偏移（按符号源码的 UTF-8 字节）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 /// lsp_definition / lsp_references / lsp_hover 的位置参数。
@@ -308,8 +338,8 @@ pub struct SearchHit {
 /// truncated_hits=<k> tokens≈<t>/budget=<b>`，次行列名，数据行
 /// `file<TAB>symbol<TAB>start<TAB>end<TAB>score<TAB>snippet`，score 四位
 /// 小数、snippet 内换行转义为字面 \n、symbol 缺省 "-"）。JSON 壳保留
-/// mode / degraded / degraded_reason / elapsed_ms / total_candidates
-/// （N=1 元数据）；降级显式与候选计数语义不变（产物语义硬化）。
+/// mode / degraded / degraded_reason / elapsed_ms / total_candidates /
+/// truncated_snippets / next_offset；重复行仅引用同文件前序命中，引用以 JSON sentinel 标记。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
     /// 命中行文本（紧凑格式，见类型文档）；空结果仅元信息行 + 列名行。
@@ -325,6 +355,12 @@ pub struct SearchResult {
     pub degraded_reason: String,
     /// 本挂载参与检索排序的候选块总数。
     pub total_candidates: u64,
+    /// 被输出片段行数或字节上限截断的命中数。
+    #[serde(default)]
+    pub truncated_snippets: usize,
+    /// 结果列表下一页偏移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
 }
 
 /// get_file_outline 单条符号。
@@ -364,6 +400,15 @@ pub struct SymbolCode {
     pub end_line: u32,
     /// 完整实现体文本。
     pub code: String,
+    /// 实现正文是否因输出保护而截断。
+    #[serde(default)]
+    pub truncated: bool,
+    /// 截断前正文的 UTF-8 字节数。
+    #[serde(default)]
+    pub original_bytes: usize,
+    /// 后续源码分页字节偏移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
 }
 
 /// lsp 位置。
@@ -493,6 +538,8 @@ mod tests {
             degraded: false,
             degraded_reason: String::new(),
             total_candidates: 0,
+            truncated_snippets: 0,
+            next_offset: None,
         })
         .unwrap();
         for key in [
@@ -502,6 +549,7 @@ mod tests {
             "degraded",
             "degraded_reason",
             "total_candidates",
+            "truncated_snippets",
         ] {
             assert!(
                 search.get(key).is_some(),
@@ -725,6 +773,8 @@ mod tests {
             degraded: false,
             degraded_reason: String::new(),
             total_candidates: 12,
+            truncated_snippets: 0,
+            next_offset: None,
         });
         round_trip(&FileOutline {
             file: "src/a.rs".into(),
@@ -742,6 +792,9 @@ mod tests {
             start_line: 1,
             end_line: 2,
             code: "fn f() {}".into(),
+            truncated: false,
+            original_bytes: 9,
+            next_offset: None,
         });
         round_trip(&LocationsReport {
             locations: vec![Location {

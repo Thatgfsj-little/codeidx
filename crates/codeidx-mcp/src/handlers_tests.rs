@@ -145,6 +145,16 @@ fn repo_map_text_payload_with_truncation_and_focus() {
     assert!(text.contains("helper_spinner"), "map: {text}");
     assert!(text.contains("src/utils.rs:"));
 
+    let scoped = text_of(get_repo_map(&json!({
+        "path": root,
+        "path_prefix": "src",
+        "max_depth": 0,
+        "max_tokens": 3500
+    })));
+    assert!(scoped.contains("src/utils.rs:"), "scoped map: {scoped}");
+    assert!(!scoped.contains("src/nested/"), "depth filter: {scoped}");
+    assert!(!scoped.contains("tests/"), "prefix boundary: {scoped}");
+
     let tiny = text_of(get_repo_map(&json!({"path": root, "token_budget": 80})));
     assert!(tiny.contains("truncated"), "tiny map: {tiny}");
 
@@ -160,6 +170,26 @@ fn repo_map_text_payload_with_truncation_and_focus() {
         "focus top3: {top3:?}"
     );
     unmount_project(&json!({"path": root})).expect("unmount");
+}
+
+#[test]
+fn search_next_offset_tracks_rendered_prefix_without_skipping_rows() {
+    assert_eq!(page_next_offset(4, 2, 5, false), Some(6));
+    assert_eq!(page_next_offset(4, 5, 5, true), Some(9));
+    assert_eq!(page_next_offset(4, 0, 5, true), None);
+    assert_eq!(page_next_offset(1000, 1, 2, false), None);
+}
+
+#[test]
+fn snippet_prefix_pages_utf8_and_long_single_lines() {
+    let text = "αβγ";
+    let first = snippet_prefix(text, 1, 2);
+    assert_eq!(first, "α");
+    assert_eq!(&text[first.len()..], "βγ");
+    let one_line = "a\nb\nc";
+    let first = snippet_prefix(one_line, 1, 100);
+    assert_eq!(first, "a\n");
+    assert_eq!(&one_line[first.len()..], "b\nc");
 }
 
 #[test]
@@ -192,6 +222,26 @@ fn search_code_modes_dispatch() {
     // total_candidates 为正（固定字段集恒出现）。
     assert_eq!(value["degraded"], false, "keyword never degrades");
     assert_eq!(value["degraded_reason"], "");
+    let paged = json_of(search_code(&json!({
+        "format":"json", "path":root, "query":"unicorn_marker_fn", "mode":"keyword", "top_k":1
+    })));
+    assert_eq!(paged["next_offset"], 1);
+    let next_page = json_of(search_code(&json!({
+        "format":"json", "path":root, "query":"unicorn_marker_fn", "mode":"keyword", "top_k":1, "offset":paged["next_offset"]
+    })));
+    assert_ne!(paged["results"], next_page["results"]);
+    let budget_page = json_of(search_code(&json!({
+        "format":"json", "path":root, "query":"unicorn_marker_fn", "mode":"keyword", "top_k":8, "token_budget":200
+    })));
+    let data_count = |s: &str| {
+        s.lines()
+            .filter(|line| !line.starts_with('#') && !line.starts_with("file\t"))
+            .count()
+    };
+    let count = data_count(budget_page["results"].as_str().unwrap());
+    if count > 0 && count < 8 {
+        assert_eq!(budget_page["next_offset"], count);
+    }
     assert!(
         value["total_candidates"].as_u64().unwrap() > 0,
         "candidate pool: {}",
@@ -301,11 +351,11 @@ fn hits_to_lines_compact_rows_and_budget() {
             snippet: "top level".into(),
         },
     ];
-    let out = hits_to_lines(&hits, 1200);
+    let out = hits_to_lines(&hits, 1200).0;
     let lines: Vec<&str> = out.lines().collect();
     assert!(
         lines[0].starts_with("# search hits=2 truncated_hits=0 tokens≈")
-            && lines[0].ends_with("/budget=1200"),
+            && lines[0].ends_with("/budget=1200 evidence=snippets_not_definitions"),
         "header: {}",
         lines[0]
     );
@@ -348,13 +398,14 @@ fn hits_to_lines_compact_rows_and_budget() {
             snippet: "y".repeat(50),
         },
     ];
-    let truncated = hits_to_lines(&long_hits, 200);
+    let truncated = hits_to_lines(&long_hits, 200).0;
     assert!(
         truncated.contains("# search hits=0 truncated_hits=2"),
         "budget cuts all rows: {truncated}"
     );
     // 只放第一条（第一条 ~240 tokens 已超 200）。
-    let partial = hits_to_lines(&long_hits, 240);
+    let (partial, shown) = hits_to_lines(&long_hits, 240);
+    assert_eq!(shown, 1);
     assert!(
         partial.contains("# search hits=1 truncated_hits=1"),
         "one row survives: {}",
@@ -363,10 +414,10 @@ fn hits_to_lines_compact_rows_and_budget() {
     assert!(partial.contains("src/long_a.rs	"));
 
     // 空 hits：仅元信息行 + 列名行，计数真实为零。
-    let empty = hits_to_lines(&[], 1200);
+    let empty = hits_to_lines(&[], 1200).0;
     assert_eq!(
         empty,
-        "# search hits=0 truncated_hits=0 tokens≈0/budget=1200
+        "# search hits=0 truncated_hits=0 tokens≈0/budget=1200 evidence=snippets_not_definitions
 file	symbol	start	end	score	snippet
 "
     );
@@ -435,6 +486,28 @@ fn mount_report_counts_three_skip_kinds() {
 }
 
 #[test]
+fn read_symbol_rejects_duplicate_names_in_one_file() {
+    let root = temp_project("ambiguous-symbol");
+    fs::write(
+        root.join("src/ambiguous.rs"),
+        "mod a {\n    pub fn repeated() {}\n}\nmod b {\n    pub fn repeated() {}\n}\n",
+    )
+    .expect("write same-name definitions");
+    mount_project(&json!({"path": root})).expect("mount");
+    let result = read_symbol(&json!({
+        "path": root,
+        "file_path": "src/ambiguous.rs",
+        "symbol_name": "repeated"
+    }));
+    unmount_project(&json!({"path": root})).expect("unmount");
+    let err = result.expect_err("same-file definitions must be ambiguous");
+    assert_eq!(
+        err.message,
+        "ambiguous symbol: \"repeated\" matches multiple definitions in \"src/ambiguous.rs\""
+    );
+}
+
+#[test]
 fn outline_and_read_symbol_json() {
     let root = temp_project("outline");
     mount_project(&json!({"path": root})).expect("mount");
@@ -472,6 +545,21 @@ fn outline_and_read_symbol_json() {
         .as_str()
         .unwrap()
         .contains("pub fn unicorn_marker_fn"));
+
+    let first_page = json_of(read_symbol(&json!({
+        "format": "json", "path": root, "file_path": "src/lib.rs",
+        "symbol_name": "unicorn_marker_fn", "max_snippet_lines": 1, "offset": 0
+    })));
+    assert_eq!(first_page["truncated"], true);
+    assert_eq!(first_page["start_line"], value["start_line"]);
+    let second_page = json_of(read_symbol(&json!({
+        "format": "json", "path": root, "file_path": "src/lib.rs",
+        "symbol_name": "unicorn_marker_fn", "max_snippet_lines": 1, "offset": first_page["next_offset"]
+    })));
+    let start = first_page["start_line"].as_u64().unwrap();
+    assert_eq!(first_page["end_line"], start);
+    assert_eq!(second_page["start_line"], start + 1);
+    assert_eq!(second_page["end_line"], start + 1);
 
     let err = read_symbol(&json!({
         "path": root,

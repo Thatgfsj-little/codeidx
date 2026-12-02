@@ -61,13 +61,13 @@ pub const TOOL_SPECS: [ToolSpec; 12] = [
     },
     ToolSpec {
         name: tool_name::GET_REPO_MAP,
-        description: "按 PageRank 选择符号。紧凑正文按文件分组，缩进记录行号、类型和名称。",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"focus_files":{"type":"array","items":{"type":"string"},"description":"聚焦文件（相对路径，其符号权重显著提升）"},"token_budget":{"type":"integer","minimum":1,"description":"输出 token 预算","default":3000}},"required":["path"]}"#,
+        description: "按 PageRank 选择符号，默认 3500 tokens；支持路径前缀和目录深度筛选。紧凑正文按文件分组。",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"focus_files":{"type":"array","items":{"type":"string"},"description":"聚焦文件（相对路径，其符号权重显著提升）"},"token_budget":{"type":"integer","minimum":1,"maximum":8000,"description":"旧版兼容字段；与 max_tokens 等效"},"max_tokens":{"type":"integer","minimum":1,"maximum":8000,"description":"RepoMap 紧凑正文 token 硬预算","default":3500},"path_prefix":{"type":"string","description":"只显示此前缀下的文件，按目录边界匹配"},"max_depth":{"type":"integer","minimum":0,"maximum":64,"description":"最大相对路径目录深度，根目录文件为 0"}},"required":["path"]}"#,
     },
     ToolSpec {
         name: tool_name::SEARCH_CODE,
         description: "检索代码（keyword/vector/hybrid）。紧凑结果先给实际模式、降级和截断，再按 @path 分组，命中含排名、行范围、分数、符号和片段。",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"query":{"type":"string","description":"检索词"},"mode":{"type":"string","enum":["hybrid","keyword","vector"],"description":"检索模式","default":"hybrid"},"top_k":{"type":"integer","minimum":1,"maximum":50,"description":"返回命中数上限","default":8},"token_budget":{"type":"integer","minimum":200,"maximum":8000,"description":"结果 token 预算（超预算数据行截断并计 truncated_hits）","default":1200}},"required":["path","query"]}"#,
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"query":{"type":"string","description":"检索词"},"mode":{"type":"string","enum":["hybrid","keyword","vector"],"description":"检索模式","default":"hybrid"},"top_k":{"type":"integer","minimum":1,"maximum":50,"description":"返回命中数上限","default":8},"token_budget":{"type":"integer","minimum":200,"maximum":8000,"description":"结果 token 预算（超预算数据行截断并计 truncated_hits）","default":1200},"max_snippet_lines":{"type":"integer","minimum":1,"maximum":3,"description":"单条命中片段的最大行数","default":3},"max_bytes":{"type":"integer","minimum":1,"maximum":8000,"description":"单条命中片段最大 UTF-8 字节数","default":1200},"dedup_lines":{"type":"boolean","description":"仅紧凑文本：允许使用同文件重复行引用","default":false},"offset":{"type":"integer","minimum":0,"maximum":1000,"description":"搜索命中分页起始偏移","default":0}},"required":["path","query"]}"#,
     },
     ToolSpec {
         name: tool_name::GET_FILE_OUTLINE,
@@ -77,7 +77,7 @@ pub const TOOL_SPECS: [ToolSpec; 12] = [
     ToolSpec {
         name: tool_name::READ_SYMBOL,
         description: "返回指定符号的完整实现代码。",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"file_path":{"type":"string","description":"符号所在文件相对路径"},"symbol_name":{"type":"string","description":"符号名"}},"required":["path","file_path","symbol_name"]}"#,
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"file_path":{"type":"string","description":"符号所在文件相对路径"},"symbol_name":{"type":"string","description":"符号名"},"max_snippet_lines":{"type":"integer","minimum":1,"maximum":2000,"description":"实现正文最大行数","default":200},"max_bytes":{"type":"integer","minimum":1,"maximum":64000,"description":"实现正文最大 UTF-8 字节数","default":12000},"offset":{"type":"integer","minimum":0,"maximum":4294967295,"description":"符号正文内的 UTF-8 字节偏移，续页使用 next_offset","default":0}},"required":["path","file_path","symbol_name"]}"#,
     },
     ToolSpec {
         name: tool_name::LSP_DEFINITION,

@@ -15,6 +15,8 @@ pub enum CallTarget {
     Owner(String),
     /// A module-qualified free function.
     Module(String),
+    /// A specific free function in the same source file.
+    LocalFunction(u32),
     /// No adequate candidate-selection evidence.
     Unresolved,
 }
@@ -24,6 +26,8 @@ pub enum CallTarget {
 pub enum CallSiteKind {
     /// The grammar identifies an invocation.
     Call,
+    /// An invocation through a syntactically resolved function pointer.
+    Indirect,
     /// A callable name was passed as an argument. Execution is unknown.
     Callback,
     /// Legacy coarse symbol reference with no column or call syntax.
@@ -65,6 +69,7 @@ pub(crate) fn extract_calls(
         })
         .map(|s| s.name.as_str())
         .collect();
+    let pointers = (lang == Lang::Rust).then(|| call_targets::RustPointers::new(root, text));
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
@@ -90,13 +95,17 @@ pub(crate) fn extract_calls(
             {
                 evidence = CallTarget::Unresolved;
             }
-            calls.push(site(
-                token.unwrap_or(target),
-                token,
-                text,
-                CallSiteKind::Call,
-                evidence,
-            ));
+            let (name, kind, evidence) = pointers
+                .as_ref()
+                .and_then(|pointers| pointers.resolve(target, text))
+                .map_or((token, CallSiteKind::Call, evidence), |function| {
+                    (
+                        field(function, &["name"]),
+                        CallSiteKind::Indirect,
+                        CallTarget::LocalFunction(function.start_position().row as u32 + 1),
+                    )
+                });
+            calls.push(site(token.unwrap_or(target), name, text, kind, evidence));
             if let Some(args) = field(node, &["arguments"]).or_else(|| {
                 let mut walk = node.walk();
                 let args = node.named_children(&mut walk).find(|n| {

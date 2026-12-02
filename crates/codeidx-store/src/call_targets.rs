@@ -7,6 +7,7 @@ pub(super) struct Definition {
     pub path: String,
     pub kind: String,
     pub owner: Option<String>,
+    pub start_line: u32,
 }
 
 #[derive(Default)]
@@ -25,9 +26,20 @@ impl Candidates {
         qualifier: Option<&str>,
     ) -> Self {
         let mut result = Self::default();
+        let local_line = if kind == "local_function" {
+            qualifier.and_then(|line| line.parse().ok())
+        } else {
+            None
+        };
         for def in definitions {
             let compatible = match kind {
                 "bare" => def.kind == "fn" && def.owner.is_none(),
+                "local_function" => {
+                    def.kind == "fn"
+                        && def.owner.is_none()
+                        && def.path == path
+                        && local_line == Some(def.start_line)
+                }
                 "owner" => {
                     def.kind == "method"
                         && qualifier.is_some()
