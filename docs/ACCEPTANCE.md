@@ -24,7 +24,7 @@ awk 'length > 0 && FNR > 1000 { print FILENAME": "FNR" lines"; bad=1 } END { exi
 | # | 用例 | 断言 |
 |---|---|---|
 | F1.1 | initialize → initialized | protocolVersion/tools 能力返回，`tools.listChanged=false`，无 `instructions` |
-| F1.2 | tools/list | 挂载前一次返回全部 13 个工具 |
+| F1.2 | tools/list | 挂载前一次返回全部 14 个工具 |
 | F1.3 | mount_project(fixtures) | mounted=true, files>0, symbols>0, elapsed_ms 记录 |
 | F1.4 | list_mounted_projects | 含该 path，lsps 为空数组 |
 | F1.5 | get_repo_map(budget=1000) | 非空；被多次引用的核心符号排前；截断标记生效 |

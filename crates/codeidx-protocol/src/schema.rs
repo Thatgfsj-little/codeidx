@@ -1,4 +1,4 @@
-//! 13 个工具的元数据与 JSON Schema 字符串。
+//! 14 个工具的元数据与 JSON Schema 字符串。
 //!
 //! [`TOOL_SPECS`] 是 tools/list 与路由表共用的事实来源：
 //! schema 字符串在此一次定义，单测保证其可解析、结构合法。
@@ -37,8 +37,8 @@ impl ToolSpec {
     }
 }
 
-/// 全部 13 个工具的规格表（顺序即 tools/list 下发顺序）。
-pub const TOOL_SPECS: [ToolSpec; 13] = [
+/// 全部 14 个工具的规格表（顺序即 tools/list 下发顺序）。
+pub const TOOL_SPECS: [ToolSpec; 14] = [
     ToolSpec {
         name: tool_name::MOUNT_PROJECT,
         description: "挂载项目并在内存中构建索引，默认监听文件变更自动同步；其余工具仅对已挂载项目可用。",
@@ -119,6 +119,11 @@ pub const TOOL_SPECS: [ToolSpec; 13] = [
         description: "对比两棵已挂载树的已索引文件（按相对路径与 blake3）：给出是否一致、内容指纹、仅 A / 仅 B / 内容不同的文件，并回显双方 git HEAD 与脏状态。覆盖范围仅已索引文件（scope=indexed_files），未索引文件不参与对比。",
         schema_json: r#"{"type":"object","properties":{"path_a":{"type":"string","description":"树 A 根目录绝对路径（必须已挂载）"},"path_b":{"type":"string","description":"树 B 根目录绝对路径（必须已挂载）"},"max_items":{"type":"integer","minimum":1,"maximum":200,"default":20,"description":"每类路径列表的条数上限"}},"required":["path_a","path_b"]}"#,
     },
+    ToolSpec {
+        name: tool_name::INSPECT_ARTIFACT,
+        description: "产物溯源：只读解析二进制（不执行、不联网）的 sha256、格式与 Go buildinfo（vcs.revision/modified），并与候选源码树的 git HEAD 比对。HEAD 相同不代表逐字节一致；无 vcs 信息时不做匹配。无需先挂载。",
+        schema_json: r#"{"type":"object","properties":{"artifact_path":{"type":"string","description":"待检产物的绝对路径（只读，不执行）"},"candidates":{"type":"array","items":{"type":"string"},"maxItems":32,"description":"候选源码树绝对路径，按 git HEAD 与产物 vcs.revision 比对"}},"required":["artifact_path"]}"#,
+    },
 ];
 
 #[cfg(test)]
@@ -127,8 +132,8 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn specs_cover_13_unique_contract_tools() {
-        assert_eq!(TOOL_SPECS.len(), 13);
+    fn specs_cover_14_unique_contract_tools() {
+        assert_eq!(TOOL_SPECS.len(), 14);
         let names: Vec<_> = TOOL_SPECS.iter().map(|spec| spec.name).collect();
         let unique: std::collections::HashSet<_> = names.iter().copied().collect();
         assert_eq!(names.len(), unique.len(), "tool names must be unique");
@@ -146,6 +151,7 @@ mod tests {
             "lsp_hover",
             "trace_calls",
             "compare_trees",
+            "inspect_artifact",
         ] {
             assert!(names.contains(&expected), "missing tool: {expected}");
         }

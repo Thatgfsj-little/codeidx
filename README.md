@@ -93,6 +93,7 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 | 调用链与影响范围 | `trace_calls` |
 | 树的版本身份与内容对比 | `compare_trees`（`mount_project` 回执自带溯源） |
 | 定义、引用和类型信息 | `lsp_definition`、`lsp_references`、`lsp_hover` |
+| 产物溯源（无需挂载） | `inspect_artifact` |
 
 `path` 为项目根目录的绝对路径，`file_path` 为项目内相对路径。LSP 行号从 1 开始，列号使用 UTF-16 代码单元计数，从 0 开始。stdio 使用逐行 JSON-RPC，日志走 stderr。详见[架构与协议](ARCHITECTURE.md)。
 
@@ -137,6 +138,35 @@ D	controller/relay.go
 ```
 
 数据行的前缀中，`A` 表示只在 A 中存在，`B` 表示只在 B 中存在，`D` 表示两边都有但内容不同。
+
+### 产物溯源 inspect_artifact
+
+`inspect_artifact` 回答"这个二进制是用哪棵源码树的哪个提交构建的"。它只读打开产物，计算大小、流式 sha256、按魔数识别 ELF / Mach-O / PE，并自行解析 Go 1.18+ 的 buildinfo（`go version`、主模块、`vcs.revision`、`vcs.time`、`vcs.modified`）。再对 `candidates`（最多 32 个目录，无需先挂载）读取 git HEAD 与工作区状态，HEAD 等于 `vcs.revision` 的第一个候选写入 `matched_tree`，命中多个时在 `notes` 中全部列出。工具**不执行产物**，不调用 go 工具链，不访问网络或 docker。
+
+```json
+{"artifact_path":"/abs/new-api","candidates":["/abs/trees/baseline","/abs/trees/fixed"],"format":"json"}
+```
+
+compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`），最后是 `note\t...` 行。JSON 给出完整值。
+
+**能证明**：二进制自报的提交与某棵候选树的 HEAD 一致，即该产物声称由这个提交构建。
+
+**不能证明**：
+
+- `vcs.modified=true`：构建时工作区有未提交改动，HEAD 匹配不代表源码逐字节一致；
+- 候选树自身 dirty：HEAD 相同，但当前工作区内容已经偏离该提交；
+- `-buildvcs=false` 或在无 `.git` 的目录中构建：没有 `vcs.revision`，此时 `matched_tree` 恒为空串，工具不做任何猜测匹配，只能比对依赖或做可复现构建；
+- 构建参数不同（`-ldflags`、`-tags`、`CGO_ENABLED`、工具链版本）：同一提交也会得到不同的二进制；
+- buildinfo 是二进制自报信息，可以被篡改，它不是签名。
+
+旧版（Go 1.17 及更早）的指针式 buildinfo 不解析，会在 `notes` 中报告 `legacy buildinfo format not supported`。
+
+需要逐字节确认时，推荐按以下流程手工比对：
+
+1. **取产物（由用户完成）**：例如 `docker cp <容器>:/app/new-api ./new-api`。本工具不访问容器。
+2. **定位候选**：用 `inspect_artifact` 找到 `matched_tree`，确认 `vcs_modified="false"` 且该候选不 dirty。
+3. **同参数重建**：在该候选树上使用相同 Go 版本（`go_version`）、`-trimpath`、相同 `-ldflags` / `-tags` / `CGO_ENABLED` / `GOOS` / `GOARCH` 重新构建。可用 `go version -m` 查看原产物记录的 build 设置。
+4. **sha256 对比**：再次调用 `inspect_artifact`，或执行 `sha256sum`，比较两个产物的 `sha256`。相同才说明逐字节一致；不同则说明构建参数或源码仍有差异。
 
 <a name="terminal"></a>
 

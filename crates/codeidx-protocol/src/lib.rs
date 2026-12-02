@@ -16,6 +16,7 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod schema;
 pub mod tools;
+mod tools_artifact;
 
 pub use error::ToolError;
 pub use jsonrpc::{

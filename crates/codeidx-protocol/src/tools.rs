@@ -41,6 +41,8 @@ pub mod tool_name {
     pub const TRACE_CALLS: &str = "trace_calls";
     /// compare_trees
     pub const COMPARE_TREES: &str = "compare_trees";
+    /// inspect_artifact
+    pub const INSPECT_ARTIFACT: &str = "inspect_artifact";
 }
 
 /// trace_calls 的遍历方向。
@@ -912,3 +914,9 @@ pub struct TreeProvenance {
     /// 指纹覆盖范围；当前恒为 "indexed_files"。
     pub fingerprint_scope: String,
 }
+
+// ------------------------------------------------------- 产物溯源 DTO --
+
+pub use crate::tools_artifact::{
+    ArtifactCandidate, ArtifactReport, GoBuildInfo, InspectArtifactParams, MAX_ARTIFACT_CANDIDATES,
+};

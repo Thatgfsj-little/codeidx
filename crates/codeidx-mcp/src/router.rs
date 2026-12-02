@@ -30,6 +30,10 @@ fn route_table() -> &'static HashMap<&'static str, ToolHandler> {
         table.insert(tool_name::GET_FILE_OUTLINE, handlers::get_file_outline);
         table.insert(tool_name::READ_SYMBOL, handlers::read_symbol);
         table.insert(tool_name::COMPARE_TREES, handlers::compare_trees);
+        table.insert(
+            tool_name::INSPECT_ARTIFACT,
+            crate::handlers_artifact::inspect_artifact,
+        );
         // server.rs 单独分发 lsp_* 和 trace_calls。
         table
     })
@@ -57,7 +61,7 @@ mod tests {
     /// 工具目录的每个名称必须对应同步路由或异步分发。
     #[test]
     fn sync_table_excludes_async_tools() {
-        assert_eq!(route_table().len(), 9);
+        assert_eq!(route_table().len(), 10);
         for spec in codeidx_protocol::schema::TOOL_SPECS.iter() {
             let is_async =
                 crate::server::is_lsp_tool(spec.name) || spec.name == tool_name::TRACE_CALLS;

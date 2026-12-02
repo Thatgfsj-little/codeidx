@@ -73,6 +73,7 @@ ast, protocol  // 叶子 crate，无内部依赖
 | compare_trees | 两棵已挂载树的 identical / 差异计数摘要，加 D/A/B 前缀的差异路径（scope=indexed_files） |
 | lsp_definition / lsp_references | `path:line:character` 位置 |
 | lsp_hover | 悬停文本 |
+| inspect_artifact | 产物格式/sha256/Go buildinfo 摘要，候选树 HEAD 比对 TSV 与 note 行（无需挂载） |
 
 ## 5. 硬性工程约束
 
