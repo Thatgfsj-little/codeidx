@@ -78,7 +78,7 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 1	27-32	15.98	"unicorn_marker_fn"	"pub fn unicorn_marker_fn(cfg: &GoldConfig) -> String {…"
 ```
 
-结果按文件分组，保留全局排名、行范围、分数和代码片段。正文位于 `content[0].text`，省略 `format` 时只返回 `compact` 正文。需要 JSON 或 Markdown 展示时，分别显式传 `format: "json"` 或 `format: "md"`。`tools/list` 一次返回全部 12 个工具。挂载后可直接调用任意查询工具。
+结果按文件分组，保留全局排名、行范围、分数和代码片段。正文位于 `content[0].text`，省略 `format` 时只返回 `compact` 正文。需要 JSON 或 Markdown 展示时，分别显式传 `format: "json"` 或 `format: "md"`。`tools/list` 一次返回全部 13 个工具。挂载后可直接调用任意查询工具。
 
 搜索结果是文本片段，可能包含注释；`symbol` 是块的归属，不证明本次查询命中了定义。请用文件大纲或 LSP 复核。`read_symbol` 遇到同一文件的同名定义会报歧义，不会任选一条。
 
@@ -91,6 +91,7 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 | 仓库与文件结构 | `get_repo_map`、`get_file_outline` |
 | 找代码与读取实现 | `search_code`、`read_symbol` |
 | 调用链与影响范围 | `trace_calls` |
+| 树的版本身份与内容对比 | `compare_trees`（`mount_project` 回执自带溯源） |
 | 定义、引用和类型信息 | `lsp_definition`、`lsp_references`、`lsp_hover` |
 
 `path` 为项目根目录的绝对路径，`file_path` 为项目内相对路径。LSP 行号从 1 开始，列号使用 UTF-16 代码单元计数，从 0 开始。stdio 使用逐行 JSON-RPC，日志走 stderr。详见[架构与协议](ARCHITECTURE.md)。
@@ -98,6 +99,44 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 </details>
 
 `trace_calls` 以指定函数或自动入口生成调用树。`direction` 支持 `down`、`up` 和 `both`，用节点的文件、行和符号作为 `from` 可继续展开。`unique` 和 `same_file` 表示静态候选，不是语义确认；`✓` 表示本地 LSP 确认了项目内定义。接收者无法确定时不会仅凭同名方法强行连边。`⇢` 表示调用点未解析到项目内定义，可能是外部依赖或动态调用。缺少 LSP 时仍可查询静态结果；发生精化回退时会在摘要中标明。调用图不是完整的引用分析，零条入边不代表可删除；应复核函数指针、测试、外部 API 和条件编译。语言尚未接入 LSP 时会明确报告未配置，但不影响该语言的基础文本索引。
+
+<a name="provenance"></a>
+
+## 溯源维度
+
+同一份代码常有多个副本：主仓、`git worktree`、手工拷贝、别人发来的压缩包。`mount_project` 的回执和 `list_mounted_projects` 会说明当前挂载的是哪一份。
+
+- **git 身份**：用只读 `git` 命令读取（`rev-parse`、`status --porcelain`，带 `--no-optional-locks`，不写 `.git/index`），得到 HEAD、分支、已跟踪改动数 `dirty_tracked`、未跟踪文件数 `untracked`，以及是否为 linked worktree。目录不是 git 工作树、没有 git 或还没有提交时，`detected=false`，`reason` 写明原因。**读不到不等于干净**，这时只能参考内容指纹。
+- **内容指纹** `content_fingerprint`：先按相对路径排序，再把每个已索引文件的 `(相对路径, blake3)` 一起做一次 blake3。`fingerprint_scope` 恒为 `indexed_files`，walker 跳过的二进制、超过 512KB 的文件、不支持的语言和忽略的目录都不参与计算。`sync_project` 及自动同步之后会重新计算指纹和 git 状态，读到的不是挂载时的旧值。
+
+| 结论 | 能证明 | 不能证明 |
+|---|---|---|
+| 指纹相同 | 已索引源码的路径集合和每个文件的内容完全相同，与目录位置和 git 状态无关 | 整个目录逐字节相同，因为未索引的配置、资源和二进制可能不同；也不能证明两份代码来自同一个提交 |
+| 指纹不同 | 至少一个已索引文件的内容不同，或者有文件新增、删除、重命名 | 具体哪里不同。要定位差异，请用 `compare_trees` |
+| HEAD 相同 | 两份代码基于同一个提交 | 工作区内容相同。还要看 `dirty_tracked` 和 `untracked`，或者直接比较指纹 |
+
+compact 回执的第二行就是溯源摘要。指纹只显示前 16 位，需要完整值时传 `format: "json"`：
+
+```text
+# provenance git=1 head=<40 位 sha> branch=main dirty_tracked=0 untracked=0 linked_worktree=0 fingerprint=0123456789abcdef… files=187 scope=indexed_files reason=""
+```
+
+`list_mounted_projects` 的 TSV 每行末尾增加四列：`git_detected`、`head`、`dirty`（`dirty_tracked + untracked > 0`）和指纹前 16 位。
+
+**`compare_trees`** 对比两棵**已经挂载**的树，任意一棵未挂载时报错 `project not mounted: <path>`：
+
+```json
+{"path_a":"/abs/tree-a","path_b":"/abs/tree-b","max_items":20}
+```
+
+对比基于双方已索引文件的 `(相对路径, blake3)`，结果包括 `identical`、`fingerprint_a/b`、`only_a`、`only_b`、`differ`（路径按字典序排列，最多 `max_items` 条，默认 20，最大 200），以及不受截断影响的 `only_a_total`、`only_b_total`、`differ_total`、`same_total` 和 `truncated` 标记。它同时回显双方的 git 身份 `git_a`、`git_b`。`scope=indexed_files`，未索引的文件不参与对比。compact 正文如下：
+
+```text
+# compare_trees identical=0 same=186 differ=1 only_a=0 only_b=0 truncated=0
+D	controller/relay.go
+```
+
+数据行的前缀中，`A` 表示只在 A 中存在，`B` 表示只在 B 中存在，`D` 表示两边都有但内容不同。
 
 <a name="terminal"></a>
 

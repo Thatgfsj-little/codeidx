@@ -152,6 +152,8 @@ pub(crate) fn reconcile_changes(
     }
 
     ctx.callflow_skipped += failed as usize;
+    // 溯源刷新：文件表已变更，指纹与 git 状态（提交 / 脏改）一并重算。
+    ctx.provenance = crate::provenance::tree_provenance(&ctx.root, &ctx.files);
     SyncReport {
         added: added_n,
         modified: modified_n,
@@ -196,6 +198,7 @@ mod tests {
             callflow_skipped: 0,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            provenance: crate::provenance::tree_provenance(Path::new("/tmp/ctx"), &HashMap::new()),
         }
     }
 

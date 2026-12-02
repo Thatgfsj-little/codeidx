@@ -1,4 +1,4 @@
-//! 12 个工具的元数据与 JSON Schema 字符串。
+//! 13 个工具的元数据与 JSON Schema 字符串。
 //!
 //! [`TOOL_SPECS`] 是 tools/list 与路由表共用的事实来源：
 //! schema 字符串在此一次定义，单测保证其可解析、结构合法。
@@ -37,8 +37,8 @@ impl ToolSpec {
     }
 }
 
-/// 全部 12 个工具的规格表（顺序即 tools/list 下发顺序）。
-pub const TOOL_SPECS: [ToolSpec; 12] = [
+/// 全部 13 个工具的规格表（顺序即 tools/list 下发顺序）。
+pub const TOOL_SPECS: [ToolSpec; 13] = [
     ToolSpec {
         name: tool_name::MOUNT_PROJECT,
         description: "挂载项目并在内存中构建索引，默认监听文件变更自动同步；其余工具仅对已挂载项目可用。",
@@ -114,6 +114,11 @@ pub const TOOL_SPECS: [ToolSpec; 12] = [
           "required":["path"]
         }"#,
     },
+    ToolSpec {
+        name: tool_name::COMPARE_TREES,
+        description: "对比两棵已挂载树的已索引文件（按相对路径与 blake3）：给出是否一致、内容指纹、仅 A / 仅 B / 内容不同的文件，并回显双方 git HEAD 与脏状态。覆盖范围仅已索引文件（scope=indexed_files），未索引文件不参与对比。",
+        schema_json: r#"{"type":"object","properties":{"path_a":{"type":"string","description":"树 A 根目录绝对路径（必须已挂载）"},"path_b":{"type":"string","description":"树 B 根目录绝对路径（必须已挂载）"},"max_items":{"type":"integer","minimum":1,"maximum":200,"default":20,"description":"每类路径列表的条数上限"}},"required":["path_a","path_b"]}"#,
+    },
 ];
 
 #[cfg(test)]
@@ -122,8 +127,8 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn specs_cover_12_unique_contract_tools() {
-        assert_eq!(TOOL_SPECS.len(), 12);
+    fn specs_cover_13_unique_contract_tools() {
+        assert_eq!(TOOL_SPECS.len(), 13);
         let names: Vec<_> = TOOL_SPECS.iter().map(|spec| spec.name).collect();
         let unique: std::collections::HashSet<_> = names.iter().copied().collect();
         assert_eq!(names.len(), unique.len(), "tool names must be unique");
@@ -140,6 +145,7 @@ mod tests {
             "lsp_references",
             "lsp_hover",
             "trace_calls",
+            "compare_trees",
         ] {
             assert!(names.contains(&expected), "missing tool: {expected}");
         }
@@ -184,6 +190,8 @@ mod tests {
         assert!(schemas[tool_name::GET_FILE_OUTLINE].contains("\"file_path\""));
         assert!(schemas[tool_name::READ_SYMBOL].contains("\"symbol_name\""));
         assert!(schemas[tool_name::LSP_DEFINITION].contains("\"file_path\""));
+        assert!(schemas[tool_name::COMPARE_TREES].contains("\"path_a\""));
+        assert!(schemas[tool_name::COMPARE_TREES].contains("\"max_items\""));
         for forbidden in [
             "topK",
             "filePath",

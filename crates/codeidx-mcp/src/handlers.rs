@@ -13,14 +13,14 @@ use serde_json::Value;
 
 use codeidx_ast::{detect_lang, pagerank, Lang};
 use codeidx_protocol::tools::{
-    HoverReport, Location, LocationsReport, LspPositionParams, MountParams, OutlineParams,
-    PathParams, ProjectsReport, ReadSymbolParams, RepoMapParams, SearchHit, SearchMode,
-    SearchParams, SearchResult,
+    CompareTreesParams, HoverReport, Location, LocationsReport, LspPositionParams, MountParams,
+    OutlineParams, PathParams, ProjectsReport, ReadSymbolParams, RepoMapParams, SearchHit,
+    SearchMode, SearchParams, SearchResult,
 };
 use codeidx_protocol::{ToolError, ToolPayload};
 
 use crate::output::OutputFormat;
-use crate::{output_navigation, output_search, output_status, MANAGER};
+use crate::{output_compare, output_navigation, output_search, output_status, MANAGER};
 
 /// 参数反序列化：失败统一转执行错误（isError）。
 pub(crate) fn parse_args<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
@@ -69,6 +69,18 @@ pub fn sync_project(args: &Value) -> Result<ToolPayload, ToolError> {
     let params: PathParams = parse_args(args)?;
     let report = MANAGER.sync(Path::new(&params.path))?;
     Ok(format.render(&report, || output_status::sync(&report)))
+}
+
+/// compare_trees：两棵已挂载树的已索引文件对比。
+pub fn compare_trees(args: &Value) -> Result<ToolPayload, ToolError> {
+    let format = OutputFormat::parse(args)?;
+    let params: CompareTreesParams = parse_args(args)?;
+    let report = MANAGER.compare(
+        Path::new(&params.path_a),
+        Path::new(&params.path_b),
+        params.max_items,
+    )?;
+    Ok(format.render(&report, || output_compare::compare(&report)))
 }
 
 /// get_repo_map：parsed 全集 symbols+refs → ast::repo_map 纯文本骨架。

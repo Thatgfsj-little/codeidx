@@ -24,7 +24,7 @@ awk 'length > 0 && FNR > 1000 { print FILENAME": "FNR" lines"; bad=1 } END { exi
 | # | 用例 | 断言 |
 |---|---|---|
 | F1.1 | initialize → initialized | protocolVersion/tools 能力返回，`tools.listChanged=false`，无 `instructions` |
-| F1.2 | tools/list | 挂载前一次返回全部 12 个工具 |
+| F1.2 | tools/list | 挂载前一次返回全部 13 个工具 |
 | F1.3 | mount_project(fixtures) | mounted=true, files>0, symbols>0, elapsed_ms 记录 |
 | F1.4 | list_mounted_projects | 含该 path，lsps 为空数组 |
 | F1.5 | get_repo_map(budget=1000) | 非空；被多次引用的核心符号排前；截断标记生效 |
@@ -65,6 +65,21 @@ awk 'length > 0 && FNR > 1000 { print FILENAME": "FNR" lines"; bad=1 } END { exi
 ## 调用链与终端回归
 
 `node scripts/bb_callflow.mjs <codeidx-mcp>` 验证调用关系、上行和双向、续查、循环、预算、跨文件更新与单正文格式。`codeidx-tui --selftest` 验证原生调用链页的交互。
+
+## 溯源维度回归
+
+| # | 用例 | 断言 |
+|---|---|---|
+| P0.1 | mount 任意目录 | 回执含 `provenance`，`content_fingerprint` 为 64 位十六进制，`fingerprint_scope="indexed_files"` |
+| P0.2 | mount 非 git 目录（拷贝副本） | `provenance.git.detected=false` 且 `reason` 非空；`head` 为空串，不得冒充干净仓库 |
+| P0.3 | mount clean / dirty / untracked 的 git 树 | `detected=true`、HEAD 为 40 位 sha；脏改计入 `dirty_tracked`，未跟踪计入 `untracked` |
+| P0.4 | 同内容不同目录 / 改一字节 / 路径重命名 | 指纹分别相等、不同、不同 |
+| P0.5 | 改文件后 sync_project | `list_mounted_projects` 的 `content_fingerprint` 随之变化（指纹不过期） |
+| P0.6 | mount compact 正文 | 第二行为 `# provenance git=… fingerprint=<前 16 位>… scope=indexed_files reason=…` |
+| P1.1 | compare_trees(相同副本) | `identical=true`，`differ_total=0`，`same_total` 等于已索引文件数 |
+| P1.2 | compare_trees(改一个文件) | `identical=false`，`differ` 列出该相对路径，`fingerprint_a != fingerprint_b` |
+| P1.3 | compare_trees(任一未挂载) | isError，文案 `project not mounted: <path>` |
+| P1.4 | compare_trees(max_items 小于差异数) | 列表截断到 `max_items`，`*_total` 仍为真实总数，`truncated=true` |
 
 ## 5. 流程规范
 

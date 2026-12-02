@@ -7,7 +7,40 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use codeidx_lsp::Location;
-use codeidx_protocol::tools::{MountReport, ProjectsReport, SyncReport, UnmountReport};
+use codeidx_protocol::tools::{
+    MountReport, ProjectsReport, SyncReport, TreeProvenance, UnmountReport,
+};
+
+/// 指纹在 compact 正文只显示前 16 位（正文不膨胀；完整值走 format:"json"）。
+const FINGERPRINT_PREFIX: usize = 16;
+
+/// mount 的第二行：溯源摘要。指纹截断到 16 位并加省略号，
+/// reason 用 JSON 引号（可能含空格 / 换行）。
+fn provenance_line(prov: &TreeProvenance) -> String {
+    let reason = serde_json::to_string(&prov.git.reason).expect("reason serializes");
+    let fingerprint: String = prov
+        .content_fingerprint
+        .chars()
+        .take(FINGERPRINT_PREFIX)
+        .collect();
+    let ellipsis = if prov.content_fingerprint.chars().count() > FINGERPRINT_PREFIX {
+        "…"
+    } else {
+        ""
+    };
+    format!(
+        "# provenance git={} head={} branch={} dirty_tracked={} untracked={} \
+         linked_worktree={} fingerprint={fingerprint}{ellipsis} files={} scope={} reason={reason}\n",
+        u8::from(prov.git.detected),
+        prov.git.head,
+        prov.git.branch,
+        prov.git.dirty_tracked,
+        prov.git.untracked,
+        u8::from(prov.git.linked_worktree),
+        prov.fingerprint_files,
+        prov.fingerprint_scope,
+    )
+}
 
 fn tsv_cell(text: &str) -> Cow<'_, str> {
     if !text.contains(['\\', '\t', '\r', '\n']) {
@@ -29,10 +62,11 @@ fn tsv_cell(text: &str) -> Cow<'_, str> {
 pub(crate) fn mount(report: &MountReport) -> String {
     let path = serde_json::to_string(&report.path).expect("path serializes");
     let reason = serde_json::to_string(&report.vector_degraded_reason).expect("reason serializes");
+    let provenance = provenance_line(&report.provenance);
     format!(
         "# mount_project mounted={} path={path} files={} symbols={} elapsed_ms={} mem_est_mb={} \
          vector={} skipped_binary={} skipped_oversize={} skipped_unsupported={} \
-         vector_degraded={} vector_degraded_reason={reason}\n",
+         vector_degraded={} vector_degraded_reason={reason}\n{provenance}",
         u8::from(report.mounted),
         report.files,
         report.symbols,
@@ -61,15 +95,24 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
     );
     for project in &report.projects {
         let lsps = serde_json::to_string(&project.lsps).expect("LSP names serialize");
+        // 追加溯源列：git / head / dirty / fingerprint（前 16 位，完整值走 JSON）。
+        let fingerprint: String = project
+            .content_fingerprint
+            .chars()
+            .take(FINGERPRINT_PREFIX)
+            .collect();
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{lsps}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{lsps}\t{}\t{}\t{}\t{fingerprint}",
             tsv_cell(&project.path),
             project.files,
             project.symbols,
             u8::from(project.vector),
             u8::from(project.vector_degraded),
             tsv_cell(&project.vector_degraded_reason),
+            u8::from(project.git_detected),
+            project.head,
+            u8::from(project.dirty),
         )
         .expect("writing to String is infallible");
     }
@@ -116,6 +159,7 @@ pub(crate) fn locations(tool_name: &str, locations: &[Location]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codeidx_protocol::tools::GitProvenance;
 
     #[test]
     fn compact_sync_keeps_truncation_and_escapes_paths() {
@@ -152,13 +196,87 @@ mod tests {
             skipped_unsupported: 8,
             vector_degraded: true,
             vector_degraded_reason: "model init failed:\nno model".into(),
+            provenance: TreeProvenance {
+                git: GitProvenance {
+                    detected: true,
+                    head: "c".repeat(40),
+                    branch: "main".into(),
+                    dirty_tracked: 2,
+                    untracked: 1,
+                    linked_worktree: true,
+                    common_dir: "/repo/.git".into(),
+                    reason: String::new(),
+                },
+                content_fingerprint: "0123456789abcdef".repeat(4),
+                fingerprint_files: 3,
+                fingerprint_scope: "indexed_files".into(),
+            },
         };
+        let head = "c".repeat(40);
         assert_eq!(
             mount(&report),
-            "# mount_project mounted=1 path=\"/test repo\" files=3 symbols=4 elapsed_ms=5 \
-             mem_est_mb=0.25 vector=0 skipped_binary=6 skipped_oversize=7 skipped_unsupported=8 \
-             vector_degraded=1 vector_degraded_reason=\"model init failed:\\nno model\"\n",
+            format!(
+                "# mount_project mounted=1 path=\"/test repo\" files=3 symbols=4 elapsed_ms=5 \
+                 mem_est_mb=0.25 vector=0 skipped_binary=6 skipped_oversize=7 skipped_unsupported=8 \
+                 vector_degraded=1 vector_degraded_reason=\"model init failed:\\nno model\"\n\
+                 # provenance git=1 head={head} branch=main dirty_tracked=2 untracked=1 \
+                 linked_worktree=1 fingerprint=0123456789abcdef… files=3 scope=indexed_files reason=\"\"\n"
+            ),
         );
+    }
+
+    /// 非 git 目录：git=0、head 为空、reason 以 JSON 引号原样给出。
+    #[test]
+    fn compact_mount_provenance_line_for_non_git_tree() {
+        let prov = TreeProvenance {
+            git: GitProvenance {
+                detected: false,
+                head: String::new(),
+                branch: String::new(),
+                dirty_tracked: 0,
+                untracked: 0,
+                linked_worktree: false,
+                common_dir: String::new(),
+                reason: "fatal: not a git repository".into(),
+            },
+            content_fingerprint: "f".repeat(64),
+            fingerprint_files: 9,
+            fingerprint_scope: "indexed_files".into(),
+        };
+        assert_eq!(
+            provenance_line(&prov),
+            "# provenance git=0 head= branch= dirty_tracked=0 untracked=0 linked_worktree=0 \
+             fingerprint=ffffffffffffffff… files=9 scope=indexed_files \
+             reason=\"fatal: not a git repository\"\n"
+        );
+    }
+
+    /// list TSV 追加 git / head / dirty / fingerprint(16) 四列。
+    #[test]
+    fn compact_projects_appends_provenance_columns() {
+        let report = ProjectsReport {
+            projects: vec![codeidx_protocol::tools::ProjectInfo {
+                path: "/r".into(),
+                files: 1,
+                symbols: 2,
+                lsps: Vec::new(),
+                vector: false,
+                vector_degraded: false,
+                vector_degraded_reason: String::new(),
+                git_detected: true,
+                head: "d".repeat(40),
+                dirty: true,
+                content_fingerprint: "e".repeat(64),
+            }],
+        };
+        let text = projects(&report);
+        let row = text.lines().nth(1).expect("one row");
+        let cells: Vec<_> = row.split('\t').collect();
+        assert_eq!(cells.len(), 11);
+        assert_eq!(cells[7], "1");
+        assert_eq!(cells[8], "d".repeat(40));
+        assert_eq!(cells[9], "1");
+        assert_eq!(cells[10], "e".repeat(16));
     }
 
     #[test]

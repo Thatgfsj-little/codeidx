@@ -1,4 +1,4 @@
-//! 12 个 MCP 工具的输入 / 输出 DTO。
+//! 13 个 MCP 工具的输入 / 输出 DTO。
 //!
 //! - 输出 DTO 序列化为紧凑 JSON 文本，作为 tools/call 的 content
 //!   （ARCHITECTURE §4 的省 token 约定），字段名与表格逐字一致；
@@ -8,6 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// compare_trees 的输出 DTO 定义在 compare_dto.rs（单文件行数纪律），
+/// 这里再导出一次，保持 `tools::` 单一 import 路径。
+pub use crate::compare_dto::CompareTreesReport;
 
 /// 工具名常量（路由表与日志共用；完整事实来源是 schema::TOOL_SPECS）。
 pub mod tool_name {
@@ -35,6 +39,8 @@ pub mod tool_name {
     pub const LSP_HOVER: &str = "lsp_hover";
     /// trace_calls
     pub const TRACE_CALLS: &str = "trace_calls";
+    /// compare_trees
+    pub const COMPARE_TREES: &str = "compare_trees";
 }
 
 /// trace_calls 的遍历方向。
@@ -113,6 +119,18 @@ pub struct MountParams {
     /// 是否监听文件系统并自动更新索引（默认 true）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_sync: Option<bool>,
+}
+
+/// compare_trees 参数：两棵已挂载树的根路径。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompareTreesParams {
+    /// 树 A 根目录绝对路径（必须已挂载）。
+    pub path_a: String,
+    /// 树 B 根目录绝对路径（必须已挂载）。
+    pub path_b: String,
+    /// 每类路径列表的条数上限（默认 20，上限 200）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<u32>,
 }
 
 /// 仅需 path 的工具参数（unmount_project / sync_project）。
@@ -251,6 +269,9 @@ pub struct MountReport {
     /// 降级原因（"CODEIDX_DISABLE_VECTOR=1" / "model init failed: ..."）；
     /// 未降级为空串。
     pub vector_degraded_reason: String,
+    /// 这棵树的溯源维度（git 身份 + 已索引内容指纹）；恒出现，
+    /// git 读不到时内部 detected=false 且 reason 非空。
+    pub provenance: TreeProvenance,
 }
 
 /// unmount_project 结果。
@@ -280,6 +301,14 @@ pub struct ProjectInfo {
     pub vector_degraded: bool,
     /// 降级原因；未降级为空串。
     pub vector_degraded_reason: String,
+    /// 是否读到 git 身份（false 时 head 为空串，不代表"干净"）。
+    pub git_detected: bool,
+    /// HEAD 完整提交哈希；未检出为空串。
+    pub head: String,
+    /// 工作区是否有改动（dirty_tracked + untracked > 0）；git 未检出恒 false。
+    pub dirty: bool,
+    /// 已索引文件内容指纹（sync 后重算，不过期）。
+    pub content_fingerprint: String,
 }
 
 /// list_mounted_projects 结果。
@@ -441,6 +470,25 @@ mod tests {
     use super::*;
     use serde::de::DeserializeOwned;
 
+    /// 测试用零值溯源（git 未检出，reason 非空）。
+    fn sample_provenance() -> TreeProvenance {
+        TreeProvenance {
+            git: GitProvenance {
+                detected: false,
+                head: String::new(),
+                branch: String::new(),
+                dirty_tracked: 0,
+                untracked: 0,
+                linked_worktree: false,
+                common_dir: String::new(),
+                reason: "not a git repository".into(),
+            },
+            content_fingerprint: "ab".repeat(32),
+            fingerprint_files: 0,
+            fingerprint_scope: "indexed_files".into(),
+        }
+    }
+
     fn round_trip<T>(value: &T)
     where
         T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
@@ -465,6 +513,7 @@ mod tests {
             skipped_unsupported: 3,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            provenance: sample_provenance(),
         };
         let value: Value = serde_json::to_value(&report).unwrap();
         assert_eq!(
@@ -481,7 +530,8 @@ mod tests {
                 "skipped_oversize": 2,
                 "skipped_unsupported": 3,
                 "vector_degraded": false,
-                "vector_degraded_reason": ""
+                "vector_degraded_reason": "",
+                "provenance": serde_json::to_value(sample_provenance()).unwrap()
             })
         );
         round_trip(&report);
@@ -504,6 +554,7 @@ mod tests {
             skipped_unsupported: 0,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            provenance: sample_provenance(),
         })
         .unwrap();
         for key in [
@@ -519,6 +570,7 @@ mod tests {
             "skipped_unsupported",
             "vector_degraded",
             "vector_degraded_reason",
+            "provenance",
         ] {
             assert!(
                 value.get(key).is_some(),
@@ -593,6 +645,10 @@ mod tests {
             vector: false,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            git_detected: false,
+            head: String::new(),
+            dirty: false,
+            content_fingerprint: String::new(),
         })
         .unwrap();
         for key in [
@@ -603,6 +659,10 @@ mod tests {
             "vector",
             "vector_degraded",
             "vector_degraded_reason",
+            "git_detected",
+            "head",
+            "dirty",
+            "content_fingerprint",
         ] {
             assert!(info.get(key).is_some(), "ProjectInfo 恒出现字段缺失: {key}");
         }
@@ -691,6 +751,7 @@ mod tests {
             skipped_unsupported: 0,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            provenance: sample_provenance(),
         })
         .unwrap();
         assert!(mount.contains("\"elapsed_ms\":3"));
@@ -764,6 +825,10 @@ mod tests {
                 vector: true,
                 vector_degraded: false,
                 vector_degraded_reason: String::new(),
+                git_detected: false,
+                head: String::new(),
+                dirty: false,
+                content_fingerprint: String::new(),
             }],
         });
         round_trip(&SearchResult {
@@ -807,4 +872,43 @@ mod tests {
             contents: serde_json::json!({"type": "markdown", "value": "x"}),
         });
     }
+}
+
+// ------------------------------------------------------------ 溯源 DTO --
+
+/// 一棵树的 git 身份。
+///
+/// 硬编码纪律：全部字段恒出现。`detected=false` 时其余字段为零值，
+/// `reason` 必须非空——消费方不得把读取失败解读为"干净的非仓库目录"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitProvenance {
+    /// 是否成功读到工作树与 HEAD。
+    pub detected: bool,
+    /// HEAD 完整提交哈希；未检出为空串。
+    pub head: String,
+    /// 分支名；detached HEAD 或读取失败为空串。
+    pub branch: String,
+    /// 已跟踪文件的改动数（git status 非 "??" 行）。
+    pub dirty_tracked: u64,
+    /// 未跟踪文件数（git status "??" 行）。
+    pub untracked: u64,
+    /// 是否为 git worktree add 挂出的联动工作树。
+    pub linked_worktree: bool,
+    /// 主仓库 git 公共目录绝对路径；未知为空串。
+    pub common_dir: String,
+    /// detected=false 的原因，或 detached HEAD 等补充说明；正常为空串。
+    pub reason: String,
+}
+
+/// 一棵树的完整溯源维度：git 身份 + 内容指纹。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeProvenance {
+    /// git 身份。
+    pub git: GitProvenance,
+    /// 已索引文件内容指纹（blake3 十六进制）。
+    pub content_fingerprint: String,
+    /// 参与指纹计算的文件数。
+    pub fingerprint_files: u64,
+    /// 指纹覆盖范围；当前恒为 "indexed_files"。
+    pub fingerprint_scope: String,
 }

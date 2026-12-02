@@ -10,6 +10,7 @@ mod callflow;
 mod handlers;
 mod output;
 mod output_callflow;
+mod output_compare;
 mod output_navigation;
 mod output_search;
 mod output_status;

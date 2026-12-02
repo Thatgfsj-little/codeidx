@@ -64,12 +64,13 @@ ast, protocol  // 叶子 crate，无内部依赖
 
 | 工具 | 默认结果正文 |
 |---|---|
-| mount_project / unmount_project / sync_project | 键值摘要，含跳过、降级或同步失败数据 |
+| mount_project / unmount_project / sync_project | 键值摘要，含跳过、降级或同步失败数据；mount 第二行为 provenance 溯源摘要 |
 | list_mounted_projects | 项目 TSV |
 | get_repo_map / get_file_outline | 按路径分组的符号或单文件符号行 |
 | search_code | 模式和预算摘要，加按路径分组的命中 |
 | read_symbol | 路径、行范围和完整实现 |
 | trace_calls | 调用树、位置、置信度、截断和 LSP 降级摘要 |
+| compare_trees | 两棵已挂载树的 identical / 差异计数摘要，加 D/A/B 前缀的差异路径（scope=indexed_files） |
 | lsp_definition / lsp_references | `path:line:character` 位置 |
 | lsp_hover | 悬停文本 |
 

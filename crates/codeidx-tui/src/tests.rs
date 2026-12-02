@@ -29,6 +29,10 @@ fn mounted_app() -> App {
             vector: false,
             vector_degraded: false,
             vector_degraded_reason: String::new(),
+            git_detected: false,
+            head: String::new(),
+            dirty: false,
+            content_fingerprint: String::new(),
         }],
         ..App::default()
     }
@@ -436,6 +440,21 @@ fn apply_mount_done_activates_and_prefetches() {
         skipped_unsupported: 2,
         vector_degraded: false,
         vector_degraded_reason: String::new(),
+        provenance: codeidx_protocol::tools::TreeProvenance {
+            git: codeidx_protocol::tools::GitProvenance {
+                detected: false,
+                head: String::new(),
+                branch: String::new(),
+                dirty_tracked: 0,
+                untracked: 0,
+                linked_worktree: false,
+                common_dir: String::new(),
+                reason: "not a git repository".into(),
+            },
+            content_fingerprint: String::new(),
+            fingerprint_files: 6,
+            fingerprint_scope: "indexed_files".into(),
+        },
     })));
     assert_eq!(app.active, Some("/tmp/proj".into()));
     assert!(

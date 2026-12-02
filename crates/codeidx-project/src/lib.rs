@@ -13,8 +13,10 @@
 
 pub mod callflow;
 mod callflow_types;
+mod compare;
 mod manager;
 mod mount;
+pub mod provenance;
 mod sync;
 mod walker;
 mod watcher;

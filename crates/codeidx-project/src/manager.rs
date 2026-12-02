@@ -13,12 +13,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use codeidx_ast::ParsedFile;
-use codeidx_protocol::tools::{MountReport, ProjectInfo, SyncReport, UnmountReport};
+use codeidx_protocol::tools::{
+    CompareTreesReport, MountReport, ProjectInfo, SyncReport, TreeProvenance, UnmountReport,
+};
 use codeidx_protocol::ToolError;
 use codeidx_store::Store;
 use dashmap::DashMap;
 
-use crate::{mount, sync, walker, watcher};
+use crate::{compare, mount, provenance, sync, walker, watcher};
 
 /// 单项目索引上下文：内存库 + 解析缓存 + 文件记录表 + 向量降级态。
 pub struct ProjectContext {
@@ -35,6 +37,9 @@ pub struct ProjectContext {
     pub vector_degraded: bool,
     /// 降级原因（mount.rs resolve_vector 产出）；未降级为空串。
     pub vector_degraded_reason: String,
+    /// 溯源缓存（git 身份 + 已索引内容指纹）；mount 时填充，
+    /// 每次增量同步（手动 / 自动）后重算，保证指纹不过期。
+    pub provenance: TreeProvenance,
 }
 
 /// 单文件索引记录（增量 sync 的 mtime+size 快筛依据）。
@@ -102,7 +107,18 @@ impl ProjectManager {
         let subscription = auto_sync
             .then(|| watcher::Subscription::register(&root))
             .transpose()?;
-        let built = mount::build_context(&root, enable_vector)?;
+        // git 子进程（毫秒级）与全量构建并行，不阻塞 rayon 解析。
+        let (built, git) = std::thread::scope(|scope| {
+            let git = scope.spawn(|| provenance::git_provenance(&root));
+            let built = mount::build_context(&root, enable_vector);
+            let git = git
+                .join()
+                .unwrap_or_else(|_| provenance::git_unavailable("git provenance thread panicked"));
+            (built, git)
+        });
+        let mut built = built?;
+        built.context.provenance = provenance::with_git(git, &built.context.files);
+        let provenance = built.context.provenance.clone();
         let files = built.context.files.len() as u64;
         let symbols = built.symbols;
         let context = Arc::new(RwLock::new(built.context));
@@ -130,6 +146,7 @@ impl ProjectManager {
             skipped_unsupported: built.skipped_unsupported,
             vector_degraded: built.vector_degraded,
             vector_degraded_reason: built.vector_degraded_reason,
+            provenance,
         })
     }
 
@@ -153,6 +170,7 @@ impl ProjectManager {
             .iter()
             .map(|entry| {
                 let ctx = entry.value().context.read().unwrap();
+                let git = &ctx.provenance.git;
                 ProjectInfo {
                     path: ctx.root.to_string_lossy().into_owned(),
                     files: ctx.files.len() as u64,
@@ -161,6 +179,10 @@ impl ProjectManager {
                     vector: ctx.store.is_vector_ready(),
                     vector_degraded: ctx.vector_degraded,
                     vector_degraded_reason: ctx.vector_degraded_reason.clone(),
+                    git_detected: git.detected,
+                    head: git.head.clone(),
+                    dirty: git.detected && git.dirty_tracked + git.untracked > 0,
+                    content_fingerprint: ctx.provenance.content_fingerprint.clone(),
                 }
             })
             .collect();
@@ -182,6 +204,21 @@ impl ProjectManager {
         let present = walker::collect_with_counts(&root);
         ctx.callflow_skipped = present.skipped_oversize as usize;
         Ok(sync::reconcile(&mut ctx, present.files, started))
+    }
+
+    /// compare_trees：两棵已挂载树的已索引文件对比（逻辑见 compare.rs）。
+    /// 任一未挂载 → `project not mounted: <path>`；max_items 缺省 20、clamp 1..=200。
+    pub fn compare(
+        &self,
+        path_a: &Path,
+        path_b: &Path,
+        max_items: Option<u32>,
+    ) -> Result<CompareTreesReport, ToolError> {
+        let max_items = compare::clamp_max_items(max_items);
+        // 逐个取快照后立刻释放读锁：同一棵树对比自身时也不重复持锁。
+        let a = compare::Snapshot::of(&self.callflow_context(path_a)?.read().unwrap());
+        let b = compare::Snapshot::of(&self.callflow_context(path_b)?.read().unwrap());
+        Ok(compare::compare(&a, &b, max_items))
     }
 
     pub(crate) fn callflow_context(

@@ -423,3 +423,142 @@ fn real_vector_smoke_chinese_query() {
     .expect("with_project smoke");
     mgr.unmount(&root).expect("cleanup");
 }
+
+// ------------------------------------------------- 溯源维度（P0 / P1）--
+
+/// mount 回执携带溯源：非 git 副本 detected=false + reason 非空，
+/// 指纹非空且 fingerprint_files 等于已索引文件数。
+#[test]
+fn mount_report_carries_provenance() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("prov-mount");
+    let report = mgr.mount(&root, false).expect("mount copy");
+    let prov = &report.provenance;
+    assert!(!prov.git.detected, "tempdir 副本不是 git 工作树");
+    assert!(!prov.git.reason.is_empty(), "读不到 git 必须有 reason");
+    assert_eq!(prov.git.head, "");
+    assert_eq!(prov.fingerprint_files, report.files);
+    assert_eq!(prov.content_fingerprint.len(), 64, "blake3 十六进制");
+    assert_eq!(prov.fingerprint_scope, "indexed_files");
+    // list 的精简溯源与 mount 一致。
+    let infos = mgr.list();
+    let info = infos.first().expect("one project listed");
+    assert!(!info.git_detected);
+    assert!(!info.dirty);
+    assert_eq!(info.head, "");
+    assert_eq!(info.content_fingerprint, prov.content_fingerprint);
+    fs::remove_dir_all(&root).ok();
+}
+
+/// sync 后指纹必须重算：改一个文件再 sync，ProjectInfo 的指纹随之变化。
+#[test]
+fn sync_refreshes_content_fingerprint() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("prov-sync");
+    let before = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .expect("mount copy")
+        .provenance
+        .content_fingerprint;
+    // 改内容（哈希必变）；mtime 粒度为秒，sleep 规避同秒同大小快筛漏判。
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn brand_new_marker() -> u32 { 42 }\n",
+    )
+    .expect("rewrite lib.rs");
+    std::thread::sleep(Duration::from_millis(1100));
+    let report = mgr.sync(&root).expect("sync");
+    assert_eq!(report.modified, 1, "一处修改");
+    let after = mgr
+        .list()
+        .first()
+        .expect("listed")
+        .content_fingerprint
+        .clone();
+    assert_ne!(after, before, "sync 后指纹必须重算，不得过期");
+    assert_eq!(after.len(), 64);
+    // 上下文缓存也同步刷新（with_project 读到同一值）。
+    mgr.with_project(&root, |ctx| {
+        assert_eq!(ctx.provenance.content_fingerprint, after);
+        assert_eq!(ctx.provenance.fingerprint_files, ctx.files.len() as u64);
+        Ok(())
+    })
+    .expect("with_project");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// 同内容的两个独立副本：指纹相等，compare_trees 判 identical。
+#[test]
+fn compare_trees_identical_copies_and_edited_copy() {
+    let mgr = ProjectManager::new();
+    let a = temp_project("cmp-a");
+    let b = temp_project("cmp-b");
+    let ra = mgr.mount_with_auto_sync(&a, false, false).expect("mount a");
+    let rb = mgr.mount_with_auto_sync(&b, false, false).expect("mount b");
+    assert_eq!(
+        ra.provenance.content_fingerprint, rb.provenance.content_fingerprint,
+        "同内容不同目录指纹相等"
+    );
+    let same = mgr.compare(&a, &b, None).expect("compare identical");
+    assert!(same.identical);
+    assert_eq!(same.differ_total, 0);
+    assert_eq!(same.same_total, ra.files);
+    assert_eq!(same.max_items, 20, "max_items 缺省 20");
+    assert_eq!(same.scope, "indexed_files");
+
+    // 改 b 的一个文件并同步 → 指纹不同、differ 列出该文件。
+    fs::write(b.join("src/utils.rs"), "pub fn changed() -> u32 { 7 }\n").expect("edit b");
+    std::thread::sleep(Duration::from_millis(1100));
+    mgr.sync(&b).expect("sync b");
+    let diff = mgr.compare(&a, &b, None).expect("compare edited");
+    assert!(!diff.identical);
+    assert_eq!(diff.differ, vec!["src/utils.rs".to_string()]);
+    assert_eq!(diff.differ_total, 1);
+    assert_eq!(diff.only_a_total, 0);
+    assert_eq!(diff.only_b_total, 0);
+    assert_ne!(diff.fingerprint_a, diff.fingerprint_b);
+
+    // 删 b 的一个文件 → only_a 列出。
+    fs::remove_file(b.join("app.py")).expect("remove app.py");
+    mgr.sync(&b).expect("sync b again");
+    let removed = mgr.compare(&a, &b, None).expect("compare removed");
+    assert_eq!(removed.only_a, vec!["app.py".to_string()]);
+    assert_eq!(removed.only_b_total, 0);
+    fs::remove_dir_all(&a).ok();
+    fs::remove_dir_all(&b).ok();
+}
+
+/// compare_trees 未挂载：两侧都走 `project not mounted: <path>`。
+#[test]
+fn compare_trees_requires_both_mounted() {
+    let mgr = ProjectManager::new();
+    let a = temp_project("cmp-unmounted");
+    mgr.mount_with_auto_sync(&a, false, false).expect("mount a");
+    let err = mgr
+        .compare(&a, &fixture_root(), None)
+        .expect_err("b not mounted");
+    assert!(
+        err.message.starts_with("project not mounted: "),
+        "message = {}",
+        err.message
+    );
+    let err = mgr
+        .compare(&fixture_root(), &a, None)
+        .expect_err("a not mounted");
+    assert!(err.message.starts_with("project not mounted: "));
+    fs::remove_dir_all(&a).ok();
+}
+
+/// 同一棵树与自身对比：identical=true 且不死锁（读锁逐个获取后释放）。
+#[test]
+fn compare_trees_self_is_identical() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("cmp-self");
+    mgr.mount_with_auto_sync(&root, false, false)
+        .expect("mount");
+    let report = mgr.compare(&root, &root, Some(1)).expect("self compare");
+    assert!(report.identical);
+    assert_eq!(report.max_items, 1);
+    assert!(!report.truncated, "无差异不触发截断");
+    fs::remove_dir_all(&root).ok();
+}

@@ -163,6 +163,11 @@ pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltCon
             callflow_skipped: skipped_other + (skipped_binary + skipped_oversize) as usize,
             vector_degraded,
             vector_degraded_reason: degraded_reason.clone(),
+            // 占位：manager 在 git 线程汇合后用真实溯源覆盖。
+            provenance: crate::provenance::with_git(
+                crate::provenance::git_unavailable("provenance not computed yet"),
+                &HashMap::new(),
+            ),
         },
         symbols,
         mem_est_mb,

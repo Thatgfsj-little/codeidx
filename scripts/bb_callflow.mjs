@@ -25,7 +25,7 @@ try {
   cpSync(fileURLToPath(new URL('../tests/fixtures/sample-project/', import.meta.url)), path, { recursive: true });
   await c.initialize();
   const catalog = (await c.call('tools/list')).result.tools;
-  expectEq(catalog.length, 12, 'catalog length');
+  expectEq(catalog.length, 13, 'catalog length');
   expectEq(catalog.find(t => t.name === 'trace_calls').inputSchema.properties.format.default, 'compact', 'default format');
   const missing = await c.toolAs('trace_calls', { path });
   expect(missing.isError && !missing.rpcError && missing.text.startsWith('error:'), 'unmounted tool error');

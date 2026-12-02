@@ -675,3 +675,93 @@ async fn lsp_dispatch_smoke_definition_on_real_rust_analyzer() {
     let un = json_of(unmount_project(&json!({"format": "json", "path": root })));
     assert_eq!(un["killed_lsps"], 1, "one rust-analyzer reaped");
 }
+
+// ------------------------------------------------- 溯源维度（P0 / P1）--
+
+/// mount compact 正文第二行为 provenance 摘要；JSON 携带完整 provenance。
+#[test]
+fn mount_compact_has_provenance_second_line() {
+    let root = temp_project("prov-line");
+    let text = text_of(mount_project(&json!({"path": root})));
+    let lines: Vec<_> = text.lines().collect();
+    assert!(lines[0].starts_with("# mount_project mounted=1"));
+    assert!(
+        lines[1].starts_with("# provenance git=0 head= "),
+        "second line = {}",
+        lines[1]
+    );
+    assert!(lines[1].contains("scope=indexed_files"));
+    assert!(lines[1].contains("files=6"));
+    assert!(lines[1].contains("fingerprint="));
+    // JSON 携带完整指纹（64 位）。
+    let value = json_of(mount_project(&json!({"format": "json", "path": root})));
+    let fp = value["provenance"]["content_fingerprint"].as_str().unwrap();
+    assert_eq!(fp.len(), 64);
+    assert_eq!(value["provenance"]["fingerprint_scope"], "indexed_files");
+    assert_eq!(value["provenance"]["git"]["detected"], false);
+    assert!(!value["provenance"]["git"]["reason"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    unmount_project(&json!({"path": root})).expect("unmount");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// compare_trees 端到端：相同副本 identical；改一文件后 differ 列出。
+#[test]
+fn compare_trees_end_to_end() {
+    let a = temp_project("cmp-e2e-a");
+    let b = temp_project("cmp-e2e-b");
+    mount_project(&json!({"path": a})).expect("mount a");
+    mount_project(&json!({"path": b})).expect("mount b");
+
+    let same = json_of(compare_trees(
+        &json!({"format": "json", "path_a": a, "path_b": b}),
+    ));
+    assert_eq!(same["identical"], true);
+    assert_eq!(same["max_items"], 20);
+    assert_eq!(same["scope"], "indexed_files");
+
+    fs::write(b.join("src/utils.rs"), "pub fn changed() -> u32 { 9 }\n").expect("edit b");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    sync_project(&json!({"path": b})).expect("sync b");
+
+    // compact 首行格式断言。
+    let text = text_of(compare_trees(&json!({"path_a": a, "path_b": b})));
+    let lines: Vec<_> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("# compare_trees identical=0 "),
+        "header = {}",
+        lines[0]
+    );
+    assert!(text.contains("D\tsrc/utils.rs"), "differ 行列出改动文件");
+
+    let diff = json_of(compare_trees(
+        &json!({"format": "json", "path_a": a, "path_b": b}),
+    ));
+    assert_eq!(diff["identical"], false);
+    assert_eq!(diff["differ"], json!(["src/utils.rs"]));
+    assert_eq!(diff["differ_total"], 1);
+    assert_ne!(diff["fingerprint_a"], diff["fingerprint_b"]);
+
+    unmount_project(&json!({"path": a})).expect("unmount a");
+    unmount_project(&json!({"path": b})).expect("unmount b");
+    fs::remove_dir_all(&a).ok();
+    fs::remove_dir_all(&b).ok();
+}
+
+/// compare_trees 未挂载：isError 文案 project not mounted。
+#[test]
+fn compare_trees_unmounted_reports_not_mounted() {
+    let a = temp_project("cmp-nm");
+    mount_project(&json!({"path": a})).expect("mount a");
+    let err = compare_trees(&json!({"path_a": a, "path_b": "/tmp/codeidx-no-such-xyz"}))
+        .expect_err("b not mounted");
+    assert!(
+        err.message.starts_with("project not mounted: "),
+        "message = {}",
+        err.message
+    );
+    unmount_project(&json!({"path": a})).expect("unmount a");
+    fs::remove_dir_all(&a).ok();
+}
