@@ -19,4 +19,5 @@ rayon = { workspace = true }
 ignore = { workspace = true }
 notify = { workspace = true }
 blake3 = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }

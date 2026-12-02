@@ -72,6 +72,7 @@ ast, protocol  // 叶子 crate，无内部依赖
 | trace_calls | 调用树、位置、置信度、截断和 LSP 降级摘要 |
 | lsp_definition / lsp_references | `path:line:character` 位置 |
 | lsp_hover | 悬停文本 |
+| inspect_artifact | 产物格式/sha256/Go buildinfo 摘要，候选树 HEAD 比对 TSV 与 note 行（无需挂载） |
 
 ## 5. 硬性工程约束
 

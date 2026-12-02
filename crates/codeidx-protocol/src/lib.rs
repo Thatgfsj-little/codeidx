@@ -1,4 +1,4 @@
-//! codeidx-protocol —— JSON-RPC 2.0 + MCP 类型 + 12 工具 DTO / Schema。
+//! codeidx-protocol —— JSON-RPC 2.0 + MCP 类型 + 13 工具 DTO / Schema。
 //!
 //! 叶子 crate（无内部依赖，见 ARCHITECTURE §2）：为 codeidx-mcp 提供协议
 //! 编解码与工具数据契约；这里的序列化产物是 docs/ACCEPTANCE.md 黑盒断言
@@ -15,6 +15,7 @@ pub mod jsonrpc;
 pub mod mcp;
 pub mod schema;
 pub mod tools;
+mod tools_artifact;
 
 pub use error::ToolError;
 pub use jsonrpc::{

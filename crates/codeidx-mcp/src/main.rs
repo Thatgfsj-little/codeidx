@@ -8,6 +8,7 @@
 
 mod callflow;
 mod handlers;
+mod handlers_artifact;
 mod output;
 mod output_callflow;
 mod output_navigation;

@@ -1,4 +1,4 @@
-//! 12 个 MCP 工具的输入 / 输出 DTO。
+//! 13 个 MCP 工具的输入 / 输出 DTO。
 //!
 //! - 输出 DTO 序列化为紧凑 JSON 文本，作为 tools/call 的 content
 //!   （ARCHITECTURE §4 的省 token 约定），字段名与表格逐字一致；
@@ -35,6 +35,8 @@ pub mod tool_name {
     pub const LSP_HOVER: &str = "lsp_hover";
     /// trace_calls
     pub const TRACE_CALLS: &str = "trace_calls";
+    /// inspect_artifact
+    pub const INSPECT_ARTIFACT: &str = "inspect_artifact";
 }
 
 /// trace_calls 的遍历方向。
@@ -808,3 +810,48 @@ mod tests {
         });
     }
 }
+
+// ------------------------------------------------------------ 溯源 DTO --
+
+/// 一棵树的 git 身份。
+///
+/// 硬编码纪律：全部字段恒出现。`detected=false` 时其余字段为零值，
+/// `reason` 必须非空——消费方不得把读取失败解读为"干净的非仓库目录"。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitProvenance {
+    /// 是否成功读到工作树与 HEAD。
+    pub detected: bool,
+    /// HEAD 完整提交哈希；未检出为空串。
+    pub head: String,
+    /// 分支名；detached HEAD 或读取失败为空串。
+    pub branch: String,
+    /// 已跟踪文件的改动数（git status 非 "??" 行）。
+    pub dirty_tracked: u64,
+    /// 未跟踪文件数（git status "??" 行）。
+    pub untracked: u64,
+    /// 是否为 git worktree add 挂出的联动工作树。
+    pub linked_worktree: bool,
+    /// 主仓库 git 公共目录绝对路径；未知为空串。
+    pub common_dir: String,
+    /// detected=false 的原因，或 detached HEAD 等补充说明；正常为空串。
+    pub reason: String,
+}
+
+/// 一棵树的完整溯源维度：git 身份 + 内容指纹。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeProvenance {
+    /// git 身份。
+    pub git: GitProvenance,
+    /// 已索引文件内容指纹（blake3 十六进制）。
+    pub content_fingerprint: String,
+    /// 参与指纹计算的文件数。
+    pub fingerprint_files: u64,
+    /// 指纹覆盖范围；当前恒为 "indexed_files"。
+    pub fingerprint_scope: String,
+}
+
+// ------------------------------------------------------- 产物溯源 DTO --
+
+pub use crate::tools_artifact::{
+    ArtifactCandidate, ArtifactReport, GoBuildInfo, InspectArtifactParams, MAX_ARTIFACT_CANDIDATES,
+};

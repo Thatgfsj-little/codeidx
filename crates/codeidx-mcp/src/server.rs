@@ -202,7 +202,7 @@ fn initialize_result() -> mcp::InitializeResult {
     }
 }
 
-/// tools/list 响应：12 个工具的描述符（schema 表为唯一事实来源）。
+/// tools/list 响应：13 个工具的描述符（schema 表为唯一事实来源）。
 fn tools_list_result() -> mcp::ToolsListResult {
     mcp::ToolsListResult {
         tools: TOOL_SPECS.iter().map(|spec| spec.to_descriptor()).collect(),
