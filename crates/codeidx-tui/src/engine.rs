@@ -134,11 +134,7 @@ fn run_cmd(
                 let (effective, degraded, reason) = if ready || mode == SearchMode::Keyword {
                     (mode, false, String::new())
                 } else {
-                    let reason = if ctx.vector_degraded && !ctx.vector_degraded_reason.is_empty() {
-                        ctx.vector_degraded_reason.clone()
-                    } else {
-                        "vector not enabled for this mount".to_string()
-                    };
+                    let reason = ctx.vector_search_degraded_reason().to_owned();
                     (SearchMode::Keyword, true, reason)
                 };
                 let hits: Vec<SearchHit> = match effective {

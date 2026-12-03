@@ -87,7 +87,15 @@ fn mount_echoes_enable_vector() {
     let value = json_of(mount_project(
         &json!({"format": "json", "path": root, "enable_vector": true}),
     ));
-    assert_eq!(value["vector"], true);
+    assert_eq!(value["vector"], cfg!(feature = "vector"));
+    #[cfg(not(feature = "vector"))]
+    {
+        assert_eq!(value["vector_degraded"], true);
+        assert_eq!(
+            value["vector_degraded_reason"],
+            codeidx_store::VECTOR_NOT_COMPILED
+        );
+    }
     unmount_project(&json!({"path": root})).expect("unmount");
 }
 
@@ -248,6 +256,12 @@ fn search_code_modes_dispatch() {
         value["total_candidates"]
     );
 
+    let expected_reason = if cfg!(feature = "vector") {
+        "vector not enabled for this mount"
+    } else {
+        codeidx_store::VECTOR_NOT_COMPILED
+    };
+
     // 缺省参数：本挂载未启用 vector，降级为 keyword 且 mode 如实
     // 回显实际执行模式（F2.5 降级可见性契约）。
     let value = json_of(search_code(
@@ -263,7 +277,7 @@ fn search_code_modes_dispatch() {
     );
     assert_eq!(value["degraded"], true, "hybrid degraded to keyword");
     assert_eq!(
-        value["degraded_reason"], "vector not enabled for this mount",
+        value["degraded_reason"], expected_reason,
         "reason must be explicit: {}",
         value["degraded_reason"]
     );
@@ -283,10 +297,7 @@ fn search_code_modes_dispatch() {
         "vector-degraded search still returns keyword hits"
     );
     assert_eq!(value["degraded"], true);
-    assert_eq!(
-        value["degraded_reason"],
-        "vector not enabled for this mount"
-    );
+    assert_eq!(value["degraded_reason"], expected_reason);
     unmount_project(&json!({"path": root})).expect("unmount");
 }
 

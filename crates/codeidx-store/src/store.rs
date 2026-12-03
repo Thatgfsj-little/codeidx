@@ -3,31 +3,41 @@
 //! 并发模型：单 `Mutex<Connection>`，每个方法"拿锁 → 完成 → 放锁"，
 //! 读嵌入器时先取快照并释放读锁，再获取连接锁。注入时持有连接锁至发布嵌入器。
 
+#[cfg(feature = "vector")]
 use std::collections::HashMap;
+#[cfg(feature = "vector")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Mutex;
+#[cfg(feature = "vector")]
+use std::sync::{Arc, RwLock};
 
 use codeidx_ast::{CallSite, ParsedFile, SymbolKind};
 use codeidx_protocol::{OutlineEntry, SymbolCode, ToolError};
 use rusqlite::{params, Connection};
 
 use crate::call_graph;
+#[cfg(feature = "vector")]
 use crate::embedder::Embedder;
 use crate::schema;
 use crate::tokens;
+#[cfg(feature = "vector")]
 use crate::vec;
 
 /// 内存索引库（Issue #4 契约）。全部方法 `&self`，可跨线程共享。
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
     /// 向量开关：true 时首次注入 embedder 后建 vec0 虚表并维护向量列。
+    #[cfg(feature = "vector")]
     pub(crate) enable_vector: bool,
     /// vec_chunks 是否已按 `vec_dim` 建成（延迟建表：维度来自首次注入
     /// 的 embedder，CODEIDX_EMBED_MODEL 切换模型时自适应）。
+    #[cfg(feature = "vector")]
     vec_ready: AtomicBool,
     /// 已建 vec_chunks 的维度（0 = 未建）。
+    #[cfg(feature = "vector")]
     vec_dim: AtomicUsize,
     /// 嵌入器注入点（None = 纯 FTS5）。写入与检索只做快照式读取。
+    #[cfg(feature = "vector")]
     pub(crate) embedder: RwLock<Option<Arc<dyn Embedder>>>,
 }
 
@@ -76,6 +86,9 @@ impl Store {
     /// 延迟到首次注入 embedder 时按 `Embedder::dim()` 动态创建
     /// （CODEIDX_EMBED_MODEL 模型切换的维度自适应）。
     pub fn new(enable_vector: bool) -> Result<Store, ToolError> {
+        #[cfg(not(feature = "vector"))]
+        let _ = enable_vector;
+        #[cfg(feature = "vector")]
         if enable_vector {
             vec::ensure_vec_registered();
         }
@@ -83,26 +96,41 @@ impl Store {
         schema::init(&conn).map_err(sqlite_err)?;
         Ok(Store {
             conn: Mutex::new(conn),
+            #[cfg(feature = "vector")]
             enable_vector,
+            #[cfg(feature = "vector")]
             vec_ready: AtomicBool::new(false),
+            #[cfg(feature = "vector")]
             vec_dim: AtomicUsize::new(0),
+            #[cfg(feature = "vector")]
             embedder: RwLock::new(None),
         })
     }
 
     /// 向量开关（mount 降级后为 false，F2.1）。
     pub fn is_vector_enabled(&self) -> bool {
-        self.enable_vector
+        #[cfg(feature = "vector")]
+        {
+            self.enable_vector
+        }
+        #[cfg(not(feature = "vector"))]
+        false
     }
 
     /// 向量检索是否实际可用（开关开启且已注入 embedder）。
     /// handlers 层据此降级并把 mode 回显为实际执行模式（F2.5 可见性契约）。
     pub fn is_vector_ready(&self) -> bool {
-        self.enable_vector && self.embedder_snapshot().is_some()
+        #[cfg(feature = "vector")]
+        {
+            self.enable_vector && self.embedder_snapshot().is_some()
+        }
+        #[cfg(not(feature = "vector"))]
+        false
     }
 
     /// 注入或撤除嵌入器。首次注入时建表，后续仅接受同维度的嵌入器。
     /// 撤除后禁用向量检索，残留向量在后续替换或删除文件时清理。
+    #[cfg(feature = "vector")]
     pub fn set_embedder(&self, e: Option<Arc<dyn Embedder>>) {
         let Some(embedder) = e else {
             // 撤除：仅清空注入点，已建表与残留向量行的 purge 语义不变。
@@ -151,6 +179,7 @@ impl Store {
     }
 
     /// 嵌入器快照（读锁 + Arc 克隆，调用方持快照期间不受撤除影响）。
+    #[cfg(feature = "vector")]
     pub(crate) fn embedder_snapshot(&self) -> Option<Arc<dyn Embedder>> {
         self.embedder.read().ok().and_then(|guard| guard.clone())
     }
@@ -182,10 +211,13 @@ impl Store {
         parsed: &ParsedFile,
         calls: Option<&[CallSite]>,
     ) -> Result<(), ToolError> {
+        #[cfg(feature = "vector")]
         let embedder = self.embedder_snapshot();
+        #[cfg(feature = "vector")]
         let vector_active = self.enable_vector && embedder.is_some();
         let mut conn = self.conn.lock().map_err(|_| poisoned())?;
         // 复用集必须先于 DELETE chunks 读出（F2.4：未变 chunk 不重 embed）。
+        #[cfg(feature = "vector")]
         let reusable: HashMap<vec::ReuseKey, Vec<u8>> = if vector_active {
             vec::read_reusable_vectors(&conn, &parsed.rel_path)
         } else {
@@ -200,6 +232,7 @@ impl Store {
             params![parsed.rel_path],
         )
         .map_err(sqlite_err)?;
+        #[cfg(feature = "vector")]
         if self.vec_ready.load(Ordering::Acquire) {
             tx.execute(
                 "DELETE FROM vec_chunks WHERE chunk_id IN (SELECT id FROM chunks WHERE rel_path = ?1)",
@@ -251,6 +284,7 @@ impl Store {
             .map_err(sqlite_err)?;
         // 3) 写新：chunks + fts +（向量激活时）复用或收集待嵌入。
         //    fts.rowid 与 chunk.id 对齐；tokens 为分词辅助列。
+        #[cfg(feature = "vector")]
         let mut pending: Vec<(i64, String)> = Vec::new();
         for c in &parsed.chunks {
             tx.execute(
@@ -272,6 +306,7 @@ impl Store {
                 params![chunk_id, c.text, tokens::tokens_column(&c.text)],
             )
             .map_err(sqlite_err)?;
+            #[cfg(feature = "vector")]
             if vector_active {
                 let key = (
                     c.symbol.clone(),
@@ -295,6 +330,7 @@ impl Store {
         }
         tx.commit().map_err(sqlite_err)?;
         // 4) 事务提交后批嵌入（锁内、事务外）：失败仅警告不回滚 FTS。
+        #[cfg(feature = "vector")]
         if let Some(em) = &embedder {
             vec::write_pending_vectors(&conn, em.as_ref(), &pending);
         }
@@ -313,6 +349,7 @@ impl Store {
             params![rel],
         )
         .map_err(sqlite_err)?;
+        #[cfg(feature = "vector")]
         if self.vec_ready.load(Ordering::Acquire) {
             // 向量行同步删除（先于 chunks：子查询依赖 chunks 行）。
             tx.execute(

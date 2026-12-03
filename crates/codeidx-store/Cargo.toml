@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["vector"]
+vector = ["dep:sqlite-vec", "dep:fastembed", "dep:tracing"]
+
 [dependencies]
 # 依赖方向（ARCHITECTURE §2）：store → ast（复用 ast 中定义的核心数据类型）。
 # 另依赖叶子 crate codeidx-protocol（Issue #4 契约：SearchHit/SymbolCode/
@@ -16,8 +20,8 @@ rusqlite = { workspace = true }
 
 # Phase 2 向量层（Issue #5）：sqlite-vec 静态注册 vec0 虚表；
 # fastembed 仅 store 内部使用（bge-small-zh-v1.5，rustls 组合见根 Cargo.toml）。
-sqlite-vec = { workspace = true }
-fastembed = { workspace = true }
+sqlite-vec = { workspace = true, optional = true }
+fastembed = { workspace = true, optional = true }
 
 # 降级 / 自愈路径的 stderr 日志（ARCHITECTURE §5.8）
-tracing = { workspace = true }
+tracing = { workspace = true, optional = true }

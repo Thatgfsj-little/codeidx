@@ -236,6 +236,29 @@ Tree-sitter 支持 Rust、Python、TypeScript、JavaScript、Go、Java、C、C++
 
 LSP 根据本机 `PATH` 查找外部服务器。Rust、Python 和 Go 已做端到端验证。Linux 和 Windows MSVC 的 MCP 已通过原生运行检查。Windows 的交互式终端界面和 macOS 的运行验收仍待验证；Ubuntu 22.04/npm 双 macOS 架构包处于本地实现及原生 CI 验收阶段，尚未发布。构建细节见[兼容性说明](docs/COMPAT.md)。
 
+## 从源码构建精简版
+
+默认构建包含向量检索。只需要 FTS5 关键词检索时，在仓库根目录运行以下命令，生成 `target/release/codeidx-mcp` 和 `target/release/codeidx-tui`。
+
+```sh
+cargo build --release --no-default-features
+```
+
+精简版省去向量索引、嵌入模型和 RRF 混合排序。`search_code` 的 `vector` 和 `hybrid` 请求会执行 `keyword`，并回显 `degraded=true` 及 `degraded_reason`。`mount_project` 收到 `enable_vector=true` 时仍正常挂载，回显 `vector=false`、`vector_degraded=true` 及 `vector_degraded_reason`。
+
+Linux x86_64 本机实测。复用本地 Cargo 下载缓存，清空各自的 release 产物后串行执行 `cargo build --offline --release`，精简版追加 `--no-default-features`。依赖数按 `cargo tree --offline -e normal --prefix none | sort -u | wc -l` 统计，精简版同样关闭默认特性。
+
+| 构建 | `codeidx-mcp` 字节数 | 普通依赖树去重行数 | Release 构建耗时 |
+|---|---:|---:|---:|
+| 默认 | 68,614,024 | 258 | 169.632 秒 |
+| 精简 | 32,180,344 | 163 | 97.336 秒 |
+
+精简版降级行为可用以下命令验证。
+
+```sh
+node scripts/bb_no_vector.mjs target/release/codeidx-mcp
+```
+
 ## 开发与验证
 
 ```sh

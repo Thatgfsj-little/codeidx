@@ -8,6 +8,10 @@ license.workspace = true
 name = "codeidx-mcp"
 path = "src/main.rs"
 
+[features]
+default = ["vector"]
+vector = ["codeidx-project/vector", "codeidx-store/vector"]
+
 [dependencies]
 # 依赖方向（ARCHITECTURE §2）：mcp → protocol, project, ast, store, lsp。
 # project/ast/store/lsp 由 Phase 1-B/C/3 接管，当前 bin 只消费 protocol。

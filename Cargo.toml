@@ -18,9 +18,9 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 # 内部 crate（依赖方向见 ARCHITECTURE §2）
 codeidx-protocol = { path = "crates/codeidx-protocol" }
-codeidx-project = { path = "crates/codeidx-project" }
+codeidx-project = { path = "crates/codeidx-project", default-features = false }
 codeidx-ast = { path = "crates/codeidx-ast" }
-codeidx-store = { path = "crates/codeidx-store" }
+codeidx-store = { path = "crates/codeidx-store", default-features = false }
 codeidx-lsp = { path = "crates/codeidx-lsp" }
 
 # 序列化与协议

@@ -8,6 +8,10 @@ license.workspace = true
 name = "codeidx-tui"
 path = "src/main.rs"
 
+[features]
+default = ["vector"]
+vector = ["codeidx-project/vector", "codeidx-store/vector"]
+
 [dependencies]
 # 引擎层直连（ARCHITECTURE §2 依赖方向：tui 与 mcp bin 平级，只消费叶子与引擎）
 codeidx-project = { workspace = true }
