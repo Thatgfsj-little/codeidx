@@ -323,11 +323,16 @@ fn collect_honors_gitignore() {
 // ------------------------------------------------------------------ Phase 2 --
 // 向量挂载管线（Issue #5）：环境变量门禁 + 真模型冒烟（#[ignore]）。
 
+#[cfg(feature = "vector")]
 use crate::manager::vm_rss_kb;
 
 /// F2.5：CODEIDX_DISABLE_VECTOR=1 时 mount 一律 vector=false 且不碰模型。
+#[cfg(feature = "vector")]
 #[test]
 fn disable_vector_env_forces_fts_only() {
+    let _guard = crate::mount::VECTOR_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     std::env::set_var("CODEIDX_DISABLE_VECTOR", "1");
     let mgr = ProjectManager::new();
     let report = mgr.mount(&fixture_root(), true).expect("mount");
@@ -353,9 +358,13 @@ fn disable_vector_env_forces_fts_only() {
 /// 联网下载）。中文查询应命中 unicorn_marker_fn（store 层等价调用）。
 ///
 /// 手动运行：cargo test -p codeidx-project real_vector -- --ignored --nocapture
+#[cfg(feature = "vector")]
 #[test]
 #[ignore = "real fastembed model required (cache at ~/.cache/codeidx-mcp)"]
 fn real_vector_smoke_chinese_query() {
+    let _guard = crate::mount::VECTOR_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let mgr = ProjectManager::new();
     let root = fixture_root();
     let rss_before = vm_rss_kb();

@@ -191,17 +191,6 @@ fn hits_to_lines(hits: &[SearchHit], token_budget: usize) -> (String, usize) {
     (out, lines.len())
 }
 
-/// 降级原因（产物语义硬化）：mount 时已降级 → 持久化原因
-/// （CODEIDX_DISABLE_VECTOR=1 / model init failed: ...）；用户本就
-/// 未请求向量 → 固定文案。keyword 模式不调用本函数（无降级）。
-fn degrade_reason_of(ctx: &codeidx_project::ProjectContext) -> String {
-    if ctx.vector_degraded {
-        ctx.vector_degraded_reason.clone()
-    } else {
-        "vector not enabled for this mount".to_string()
-    }
-}
-
 pub fn search_code(args: &Value) -> Result<ToolPayload, ToolError> {
     let format = OutputFormat::parse(args)?;
     let params: SearchParams = parse_args(args)?;
@@ -210,7 +199,7 @@ pub fn search_code(args: &Value) -> Result<ToolPayload, ToolError> {
     let token_budget = clamp_token_budget(params.token_budget);
     MANAGER.with_project(Path::new(&params.path), |ctx| {
         let started = Instant::now();
-        let effective = if ctx.store.is_vector_ready() {
+        let effective = if mode == SearchMode::Keyword || ctx.store.is_vector_ready() {
             mode
         } else {
             tracing::warn!(
@@ -221,7 +210,7 @@ pub fn search_code(args: &Value) -> Result<ToolPayload, ToolError> {
         };
         let degraded = effective != mode;
         let degraded_reason = if degraded {
-            degrade_reason_of(ctx)
+            ctx.vector_search_degraded_reason().to_owned()
         } else {
             String::new()
         };

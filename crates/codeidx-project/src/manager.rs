@@ -42,6 +42,22 @@ pub struct ProjectContext {
     pub provenance: TreeProvenance,
 }
 
+impl ProjectContext {
+    /// 向量检索降级到关键词时的原因。
+    pub fn vector_search_degraded_reason(&self) -> &str {
+        #[cfg(not(feature = "vector"))]
+        {
+            codeidx_store::VECTOR_NOT_COMPILED
+        }
+        #[cfg(feature = "vector")]
+        if self.vector_degraded {
+            &self.vector_degraded_reason
+        } else {
+            "vector not enabled for this mount"
+        }
+    }
+}
+
 /// 单文件索引记录（增量 sync 的 mtime+size 快筛依据）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {

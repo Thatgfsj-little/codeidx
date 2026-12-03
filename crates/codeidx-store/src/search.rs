@@ -107,3 +107,16 @@ impl Store {
         Ok(hits)
     }
 }
+
+#[cfg(not(feature = "vector"))]
+impl Store {
+    /// 精简构建中的直接向量调用返回不可用原因。
+    pub fn search_vector(&self, _query: &str, _top_k: usize) -> Result<Vec<SearchHit>, ToolError> {
+        Err(ToolError::new(crate::VECTOR_NOT_COMPILED))
+    }
+
+    /// 精简构建中的混合检索只执行关键词路。
+    pub fn search_hybrid(&self, query: &str, top_k: usize) -> Result<Vec<SearchHit>, ToolError> {
+        self.search_keyword(query, top_k)
+    }
+}

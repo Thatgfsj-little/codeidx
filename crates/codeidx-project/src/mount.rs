@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(feature = "vector")]
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -17,7 +18,9 @@ use crate::manager::{vm_rss_kb, FileRecord, ProjectContext};
 use crate::walker;
 use codeidx_ast::ParsedFile;
 use codeidx_protocol::ToolError;
-use codeidx_store::{Embedder, FastembedEmbedder, Store};
+use codeidx_store::Store;
+#[cfg(feature = "vector")]
+use codeidx_store::{Embedder, FastembedEmbedder};
 
 /// build_context 的构建产物。
 pub(crate) struct BuiltContext {
@@ -39,9 +42,11 @@ pub(crate) struct BuiltContext {
 }
 
 /// CODEIDX_DISABLE_VECTOR 语义下的降级原因（协议契约文案）。
+#[cfg(feature = "vector")]
 const REASON_ENV_DISABLED: &str = "CODEIDX_DISABLE_VECTOR=1";
 
 /// CODEIDX_DISABLE_VECTOR 的 truthy 判定（ARCHITECTURE §5.8）。
+#[cfg(feature = "vector")]
 fn is_truthy(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
@@ -53,6 +58,7 @@ fn is_truthy(v: &str) -> bool {
 /// - 请求 enable_vector=false → 纯 FTS5，不碰模型，不属降级；
 /// - CODEIDX_DISABLE_VECTOR truthy → 降级，原因 "CODEIDX_DISABLE_VECTOR=1"；
 /// - 模型初始化失败 → 降级，原因 "model init failed: ..."。
+#[cfg(feature = "vector")]
 fn resolve_vector(enable_vector: bool) -> (bool, Option<Arc<dyn Embedder>>, String) {
     resolve_vector_with(enable_vector, || {
         FastembedEmbedder::global().map(|e| e as Arc<dyn Embedder>)
@@ -61,6 +67,7 @@ fn resolve_vector(enable_vector: bool) -> (bool, Option<Arc<dyn Embedder>>, Stri
 
 /// 可测形态：模型初始化以闭包注入（单测覆盖全部降级分支与正常分支，
 /// 不依赖真实模型缓存）。
+#[cfg(feature = "vector")]
 fn resolve_vector_with(
     enable_vector: bool,
     model_init: impl FnOnce() -> Result<Arc<dyn Embedder>, String>,
@@ -92,12 +99,21 @@ fn resolve_vector_with(
 
 /// 全量构建一个项目的索引上下文。
 ///
-/// 流程：向量裁决（开关 + 环境变量 + 模型单例）→ VmRSS 采样 → walker
+/// 流程：向量裁决（编译特性 + 开关 + 环境变量 + 模型单例）→ VmRSS 采样 → walker
 /// 收集（含三类跳过计数）→ rayon 并行加载（binary 计数在此收敛）→
 /// Store 建库并逐文件 replace_file（单文件失败跳过）→ 汇总。
 pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltContext, ToolError> {
-    // 真实向量开关（F2.1 / F2.5）：请求 + 环境变量 + 模型单例三重决定。
+    #[cfg(feature = "vector")]
     let (vector_requested, embedder, mut degraded_reason) = resolve_vector(enable_vector);
+    #[cfg(not(feature = "vector"))]
+    let (vector_requested, degraded_reason) = (
+        false,
+        if enable_vector {
+            codeidx_store::VECTOR_NOT_COMPILED.into()
+        } else {
+            String::new()
+        },
+    );
     let rss_before = vm_rss_kb();
     let outcome = walker::collect_with_counts(root);
     let sources = outcome.files;
@@ -107,10 +123,12 @@ pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltCon
         sources.par_iter().map(walker::load_file).collect();
 
     let store = Store::new(vector_requested)?;
+    #[cfg(feature = "vector")]
     if let Some(e) = embedder {
         store.set_embedder(Some(e));
     }
     let vector = store.is_vector_ready();
+    #[cfg(feature = "vector")]
     if vector_requested && !vector {
         degraded_reason = "vector index initialization failed".into();
     }
@@ -180,14 +198,14 @@ pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltCon
     })
 }
 
-#[cfg(test)]
+/// 串行化读取或修改进程级向量环境变量的测试。
+#[cfg(all(test, feature = "vector"))]
+pub(crate) static VECTOR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, feature = "vector"))]
 mod tests {
     use super::*;
     use codeidx_store::EMBED_DIM;
-
-    /// CODEIDX_DISABLE_VECTOR 是进程级全局：三个 enable_vector=true 的
-    /// 用例必须互斥执行，且持锁期间自行清理环境，杜绝并行污染。
-    static VECTOR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// 测试用嵌入器：embed_batch 返回固定零向量。
     struct MockEmbedder;

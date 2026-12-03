@@ -290,6 +290,9 @@ fn file_outline_sorted_lowercase_kinds() {
 fn search_vector_reports_phase2_disabled() {
     let store = Store::new(true).unwrap();
     let err = store.search_vector("anything", 8).unwrap_err();
+    #[cfg(not(feature = "vector"))]
+    assert_eq!(err.message, crate::VECTOR_NOT_COMPILED);
+    #[cfg(feature = "vector")]
     assert!(
         err.message.contains("vector search disabled"),
         "错误文案不符: {}",
@@ -377,18 +380,26 @@ fn concurrent_search_smoke_no_deadlock() {
 #[test]
 fn vector_flag_recorded() {
     assert!(!Store::new(false).unwrap().is_vector_enabled());
-    assert!(Store::new(true).unwrap().is_vector_enabled());
+    assert_eq!(
+        Store::new(true).unwrap().is_vector_enabled(),
+        cfg!(feature = "vector")
+    );
 }
 
 // ------------------------------------------------------------------ Phase 2 --
 // 向量层单测（Issue #5）：确定性 MockEmbedder，禁用真模型，秒级完成。
 
+#[cfg(feature = "vector")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "vector")]
 use codeidx_protocol::SearchHit;
 
+#[cfg(feature = "vector")]
 use crate::embedder::Embedder;
+#[cfg(feature = "vector")]
 use crate::tokens::split_tokens;
+#[cfg(feature = "vector")]
 use crate::vec;
 
 /// 确定性 mock 嵌入器：词袋叠加到固定维度的确定性位置后归一化。
@@ -398,12 +409,14 @@ use crate::vec;
 /// 全文本按长度落一个 0.01 微扰位。
 /// 语义可构造：共享首字符词越多的文本 cosine 越高（相似文本相近向量）；
 /// 同一文本必得同一向量。
+#[cfg(feature = "vector")]
 struct MockEmbedder {
     dim: usize,
     /// 累计嵌入文本条数（F2.4 计数断言锚点）。
     texts_embedded: AtomicUsize,
 }
 
+#[cfg(feature = "vector")]
 impl MockEmbedder {
     fn new() -> MockEmbedder {
         MockEmbedder::new_with_dim(512)
@@ -437,6 +450,7 @@ impl MockEmbedder {
     }
 }
 
+#[cfg(feature = "vector")]
 impl Embedder for MockEmbedder {
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         self.texts_embedded.fetch_add(texts.len(), Ordering::SeqCst);
@@ -448,8 +462,10 @@ impl Embedder for MockEmbedder {
 }
 
 /// 嵌入恒失败的 mock（replace_file 自愈路径断言用）。
+#[cfg(feature = "vector")]
 struct FailEmbedder;
 
+#[cfg(feature = "vector")]
 impl Embedder for FailEmbedder {
     fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
         Err("mock embed always fails".into())
@@ -460,6 +476,7 @@ impl Embedder for FailEmbedder {
 }
 
 /// 向量测试用单符号 ParsedFile。
+#[cfg(feature = "vector")]
 fn one_chunk(
     rel: &str,
     symbol: Option<&str>,
@@ -485,6 +502,7 @@ fn one_chunk(
 }
 
 /// mock 确定性：同一文本同向量、不同文本异向量、共享词 cosine 更高。
+#[cfg(feature = "vector")]
 #[test]
 fn mock_embedder_deterministic_and_distinct() {
     let m = MockEmbedder::new();
@@ -503,6 +521,7 @@ fn mock_embedder_deterministic_and_distinct() {
 }
 
 /// 未启用 / 未注入 embedder 的错误路径文案（F2.5 锚点）。
+#[cfg(feature = "vector")]
 #[test]
 fn vector_disabled_and_missing_embedder_error_paths() {
     // enable_vector=false：注入了 embedder 也必须报 disabled（vec 表未建）。
@@ -528,6 +547,7 @@ fn vector_disabled_and_missing_embedder_error_paths() {
     );
 }
 
+#[cfg(feature = "vector")]
 #[test]
 fn vector_ddl_follows_mock_dimension() {
     for dim in [512, 1024] {
@@ -574,6 +594,7 @@ fn vector_ddl_follows_mock_dimension() {
     }
 }
 
+#[cfg(feature = "vector")]
 #[test]
 fn zero_dimension_keeps_fts_available_and_allows_retry() {
     let store = Store::new(true).unwrap();
@@ -593,6 +614,7 @@ fn zero_dimension_keeps_fts_available_and_allows_retry() {
 }
 
 /// vector 路入库后命中且 top1 语义最近；score 即 cosine、降序。
+#[cfg(feature = "vector")]
 #[test]
 fn vector_search_hits_semantic_top1() {
     let store = Store::new(true).unwrap();
@@ -635,6 +657,7 @@ fn vector_search_hits_semantic_top1() {
 /// RRF 精确数学：keyword-only 与 vector-only 名次错位场景。
 /// kw_fn 双路第一 = 1/(60+1) + 1/(60+1) = 2/61；
 /// vo_fn 仅 vector 第二 = 1/(60+2) = 1/62。
+#[cfg(feature = "vector")]
 #[test]
 fn rrf_fusion_exact_math() {
     let store = Store::new(true).unwrap();
@@ -681,6 +704,7 @@ fn rrf_fusion_exact_math() {
 }
 
 /// rrf_fuse 纯单元数学（不依赖 SQL）：双路 / 单路名次的融合分精确值。
+#[cfg(feature = "vector")]
 #[test]
 fn rrf_fuse_unit_math() {
     let hit = |line: u32| SearchHit {
@@ -709,6 +733,7 @@ fn rrf_fuse_unit_math() {
 }
 
 /// search_hybrid 与"两路运行时名次的独立 RRF 计算"逐项一致。
+#[cfg(feature = "vector")]
 #[test]
 fn hybrid_matches_runtime_rrf_computation() {
     let store = Store::new(true).unwrap();
@@ -763,6 +788,7 @@ fn hybrid_matches_runtime_rrf_computation() {
 }
 
 /// F2.4 chunk 哈希缓存：同内容二次 replace 零重 embed；改一行只重 embed 变更 chunk。
+#[cfg(feature = "vector")]
 #[test]
 fn chunk_hash_cache_reuses_embeddings() {
     let store = Store::new(true).unwrap();
@@ -816,6 +842,7 @@ fn chunk_hash_cache_reuses_embeddings() {
 }
 
 /// embed 失败不破坏 FTS 入库；同哈希重 replace 时自愈重嵌入。
+#[cfg(feature = "vector")]
 #[test]
 fn embed_failure_keeps_fts_and_heals_on_retry() {
     let store = Store::new(true).unwrap();
@@ -865,6 +892,7 @@ fn embed_failure_keeps_fts_and_heals_on_retry() {
 }
 
 /// remove_file 同步删除向量行（检索不再命中）。
+#[cfg(feature = "vector")]
 #[test]
 fn remove_file_purges_vector_rows() {
     let store = Store::new(true).unwrap();
@@ -891,6 +919,7 @@ fn remove_file_purges_vector_rows() {
 }
 
 /// 向量层并发冒烟：检索与写入并行互不阻塞出错误结果（沿用既有锁纪律）。
+#[cfg(feature = "vector")]
 #[test]
 fn concurrent_vector_search_smoke() {
     let store = Arc::new(Store::new(true).unwrap());

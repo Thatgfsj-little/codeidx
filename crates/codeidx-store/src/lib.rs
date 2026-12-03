@@ -13,16 +13,23 @@
 //! `OutlineEntry` DTO 与 `ToolError`）。protocol 无内部依赖，不产生环。
 
 mod call_graph;
+#[cfg(feature = "vector")]
 mod embedder;
 mod schema;
 mod search;
 mod store;
 mod tokens;
+#[cfg(feature = "vector")]
 mod vec;
 
 pub use call_graph::{CallConfidence, CallGraph, CallSiteKind, CallSymbol, StoredCallSite};
+#[cfg(feature = "vector")]
 pub use embedder::{Embedder, FastembedEmbedder, EMBED_DIM};
 pub use store::{Store, StoreStats};
+
+/// 未编译向量功能时，mount 与 search 共用的降级原因。
+pub const VECTOR_NOT_COMPILED: &str =
+    "vector support not compiled in (build without the vector feature)";
 
 #[cfg(test)]
 mod tests;

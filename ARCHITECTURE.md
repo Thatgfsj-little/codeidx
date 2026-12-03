@@ -49,6 +49,7 @@ ast, protocol  // 叶子 crate，无内部依赖
 - ignore（gitignore 感知遍历）、blake3（内容哈希）
 - Tree-sitter 语法索引：Rust、Python、TypeScript/JavaScript、Go、Java、C/C++、Dart、PHP、HTML、Kotlin、C#。Dart 的定义和检索不依赖 SDK；精确跳转另需 PATH 上的 `dart language-server`，尚无实机 Dart LSP 验证。
 - rusqlite（features = ["bundled", "fts5"]）、sqlite-vec（Phase 2，静态链接）、fastembed（Phase 2，懒加载全局单例）
+- Cargo 默认启用 `vector`。MCP 与 TUI 将该特性传给 project 和 store，精简构建仅执行 FTS5 关键词检索并在协议回执中说明降级原因。
 - LSP 子进程：tokio::process::Command + stdio JSON-RPC
 
 ## 4. MCP 工具契约（对外接口，黑盒验收基准）
