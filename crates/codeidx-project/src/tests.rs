@@ -562,3 +562,138 @@ fn compare_trees_self_is_identical() {
     assert!(!report.truncated, "无差异不触发截断");
     fs::remove_dir_all(&root).ok();
 }
+
+
+/// git 可用时初始化仓库并提交全部文件；不可用返回 false（调用方跳过）。
+fn git_init_commit(root: &Path) -> bool {
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    run(&["init", "-q"])
+        && run(&["add", "-A"])
+        && run(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ])
+}
+
+/// 回归（审查 Major）：等长改写并把 mtime 还原成原值，size 与 mtime 都
+/// 不变，纯快筛会漏判，指纹停在旧值。手动 sync 借 git 脏文件清单强制复核。
+#[test]
+fn manual_sync_catches_same_size_same_mtime_edit_via_git() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("prov-stale");
+    if !git_init_commit(&root) {
+        eprintln!("skip: git unavailable");
+        return;
+    }
+    let file = root.join("src/lib.rs");
+    let before = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .expect("mount")
+        .provenance
+        .content_fingerprint;
+    let original = fs::read(&file).expect("read");
+    let mtime = fs::metadata(&file).and_then(|m| m.modified()).expect("mtime");
+    // 等长改写：翻转一个字节，长度不变。
+    let mut edited = original.clone();
+    let pos = edited.iter().position(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        .expect("editable byte");
+    edited[pos] = if edited[pos] == b'x' { b'y' } else { b'x' };
+    assert_eq!(edited.len(), original.len(), "必须等长");
+    fs::write(&file, &edited).expect("rewrite");
+    // 还原 mtime，使快筛的两个判据都不变。
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .and_then(|f| f.set_modified(mtime))
+        .expect("restore mtime");
+    let report = mgr.sync(&root).expect("sync");
+    assert_eq!(report.modified, 1, "git 已知脏的文件必须被复核");
+    let after = mgr.list().first().expect("listed").content_fingerprint.clone();
+    assert_ne!(after, before, "指纹必须反映新内容，不得停在旧值");
+}
+
+/// git 读取 status 失败时：detected=true 但 dirty_counts_known=false，
+/// list 的 dirty 不得报为 false（干净），reason 必须说明原因。
+#[test]
+fn broken_git_index_reports_dirty_unknown_not_clean() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("prov-broken-index");
+    if !git_init_commit(&root) {
+        eprintln!("skip: git unavailable");
+        return;
+    }
+    fs::write(root.join(".git/index"), b"GARBAGE-NOT-AN-INDEX").expect("corrupt index");
+    let prov = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .expect("mount")
+        .provenance;
+    assert!(prov.git.detected, "HEAD 仍可读");
+    assert!(!prov.git.dirty_counts_known, "status 失败必须标注未知");
+    assert!(
+        prov.git.reason.contains("dirty counts unknown"),
+        "reason 必须说明: {}",
+        prov.git.reason
+    );
+    let info = mgr.list().into_iter().next().expect("listed");
+    assert!(!info.dirty_counts_known);
+    assert!(!info.git_reason.is_empty(), "list 也必须带 reason");
+}
+
+/// untracked 按文件计数：新目录下两个文件必须数成 2，而不是折叠的 1。
+#[test]
+fn untracked_counts_files_not_collapsed_dirs() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("prov-untracked-dir");
+    if !git_init_commit(&root) {
+        eprintln!("skip: git unavailable");
+        return;
+    }
+    fs::create_dir_all(root.join("newdir")).expect("mkdir");
+    fs::write(root.join("newdir/x.rs"), "fn x() {}\n").expect("x");
+    fs::write(root.join("newdir/y.rs"), "fn y() {}\n").expect("y");
+    let git = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .expect("mount")
+        .provenance
+        .git;
+    assert!(git.dirty_counts_known);
+    assert_eq!(git.untracked, 2, "未跟踪目录必须展开到逐个文件");
+}
+
+
+/// git 的 stderr 文案随 locale 变化会让输出不确定（中文系统上 reason 是
+/// 中文），消费方无法稳定匹配。git 调用固定 LC_ALL=C，reason 恒为英文。
+#[test]
+fn git_reason_is_locale_independent() {
+    let root = temp_project("prov-locale");
+    // 非 git 目录：reason 来自 git 的 stderr，正是受 locale 影响的那条。
+    let git = crate::provenance::git_provenance(&root);
+    assert!(!git.detected);
+    if git.reason.starts_with("git not available") {
+        eprintln!("skip: git unavailable");
+        return;
+    }
+    assert!(
+        git.reason.is_ascii(),
+        "reason 必须是与 locale 无关的英文: {}",
+        git.reason
+    );
+    assert!(
+        git.reason.contains("not a git repository"),
+        "reason 文案应稳定可匹配: {}",
+        git.reason
+    );
+}

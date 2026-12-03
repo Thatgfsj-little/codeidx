@@ -46,6 +46,14 @@ pub struct CompareTreesReport {
     pub max_items: u64,
     /// 对比覆盖范围；当前恒为 indexed_files。
     pub scope: String,
+    /// 两份快照是否取自同一时刻。
+    ///
+    /// 实现逐棵树取读锁再释放（不持双锁，规避死锁），因此两份快照之间
+    /// 自动同步可能改动过某一棵树。为 false 时本结果混合了不同时刻的
+    /// 状态，差异可能是时间差造成的假象，应重试；见 `snapshot_note`。
+    pub snapshot_consistent: bool,
+    /// snapshot_consistent=false 的具体说明；一致时为空串。
+    pub snapshot_note: String,
     /// 树 A 的 git 身份回显。
     pub git_a: GitProvenance,
     /// 树 B 的 git 身份回显。
@@ -66,6 +74,7 @@ mod tests {
             untracked: 0,
             linked_worktree: false,
             common_dir: String::new(),
+            dirty_counts_known: false,
             reason: "notgit".into(),
         }
     }
@@ -89,6 +98,8 @@ mod tests {
             truncated: false,
             max_items: 20,
             scope: "indexed_files".into(),
+            snapshot_consistent: true,
+            snapshot_note: String::new(),
             git_a: zero_git(),
             git_b: zero_git(),
         };

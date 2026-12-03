@@ -31,8 +31,15 @@ fn mounted_app() -> App {
             vector_degraded_reason: String::new(),
             git_detected: false,
             head: String::new(),
+            branch: String::new(),
+            dirty_tracked: 0,
+            untracked: 0,
+            linked_worktree: false,
             dirty: false,
+            dirty_counts_known: false,
+            git_reason: String::new(),
             content_fingerprint: String::new(),
+            fingerprint_scope: "indexed_files".into(),
         }],
         ..App::default()
     }
@@ -449,6 +456,7 @@ fn apply_mount_done_activates_and_prefetches() {
                 untracked: 0,
                 linked_worktree: false,
                 common_dir: String::new(),
+                dirty_counts_known: false,
                 reason: "not a git repository".into(),
             },
             content_fingerprint: String::new(),

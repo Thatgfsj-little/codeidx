@@ -107,8 +107,11 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 
 同一份代码常有多个副本：主仓、`git worktree`、手工拷贝、别人发来的压缩包。`mount_project` 的回执和 `list_mounted_projects` 会说明当前挂载的是哪一份。
 
-- **git 身份**：用只读 `git` 命令读取（`rev-parse`、`status --porcelain`，带 `--no-optional-locks`，不写 `.git/index`），得到 HEAD、分支、已跟踪改动数 `dirty_tracked`、未跟踪文件数 `untracked`，以及是否为 linked worktree。目录不是 git 工作树、没有 git 或还没有提交时，`detected=false`，`reason` 写明原因。**读不到不等于干净**，这时只能参考内容指纹。
+- **git 身份**：用只读 `git` 命令读取（`rev-parse`、`status --porcelain=v1 -z --untracked-files=all`，带 `--no-optional-locks`，不写 `.git/index`；固定 `LC_ALL=C` 使 `reason` 不随系统语言变化），得到 HEAD、分支、已跟踪改动数 `dirty_tracked`、未跟踪文件数 `untracked`（逐个文件计数，未跟踪目录会展开），以及是否为 linked worktree。目录不是 git 工作树、没有 git 或还没有提交时，`detected=false`，`reason` 写明原因。**读不到不等于干净**，这时只能参考内容指纹。
+- **`dirty_counts_known`**：`git status` 本身可能失败（例如 `.git/index` 损坏），此时 HEAD 仍读得到但脏状态读不到。这个字段为 `false` 时，`dirty_tracked`、`untracked` 的 `0` 和 `dirty` 的 `false` 一律表示**未知**，不表示工作区干净；原因见 `reason`。compact 输出中：mount 溯源行与 list TSV 给出 `dirty_known=0` / `dirty_known` 列为 `0`；`compare_trees` 第二行和 `inspect_artifact` 候选行的 dirty 直接渲染为 `?`。
 - **内容指纹** `content_fingerprint`：先按相对路径排序，再把每个已索引文件的 `(相对路径, blake3)` 一起做一次 blake3。`fingerprint_scope` 恒为 `indexed_files`，walker 跳过的二进制、超过 512KB 的文件、不支持的语言和忽略的目录都不参与计算。`sync_project` 及自动同步之后会重新计算指纹和 git 状态，读到的不是挂载时的旧值。
+
+  刷新的覆盖范围有明确边界：自动同步靠文件系统事件与 mtime+size 快筛定位变更，**等长改写并把 mtime 还原成原值**时两个判据都不变，这类改动只有手动 `sync_project` 才能发现——手动同步会额外向 git 查询已跟踪的脏文件清单并强制复核哈希。若目录不是 git 仓库，这个兜底不可用，此时请以 `compare_trees` 或重新 `mount_project` 为准。HEAD 变化（提交、切分支）不改动工作树，因此除工作树外还监听 git 的 gitdir / commondir / refs，linked worktree（`.git` 是文件）同样生效。
 
 | 结论 | 能证明 | 不能证明 |
 |---|---|---|
@@ -119,10 +122,26 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 compact 回执的第二行就是溯源摘要。指纹只显示前 16 位，需要完整值时传 `format: "json"`：
 
 ```text
-# provenance git=1 head=<40 位 sha> branch=main dirty_tracked=0 untracked=0 linked_worktree=0 fingerprint=0123456789abcdef… files=187 scope=indexed_files reason=""
+# provenance git=1 head=<40 位 sha> branch=main dirty_tracked=0 untracked=0 dirty_known=1 linked_worktree=0 fingerprint=0123456789abcdef… files=187 scope=indexed_files reason=""
 ```
 
-`list_mounted_projects` 的 TSV 每行末尾增加四列：`git_detected`、`head`、`dirty`（`dirty_tracked + untracked > 0`）和指纹前 16 位。
+`list_mounted_projects` 的 TSV 每行共 18 列。前 7 列不变（`path`、`files`、`symbols`、`vector`、`vector_degraded`、`vector_degraded_reason`、`lsps`），其后依次为：
+
+| 列 | 字段 | 说明 |
+|---|---|---|
+| 8 | `git_detected` | `1` 读到 git 工作树与 HEAD |
+| 9 | `head` | 完整提交哈希；未检出为空 |
+| 10 | `branch` | 分支名；detached HEAD 为空 |
+| 11 | `dirty_tracked` | 已跟踪文件改动数 |
+| 12 | `untracked` | 未跟踪文件数（逐文件） |
+| 13 | `linked_worktree` | `1` 为 `git worktree add` 挂出的工作树 |
+| 14 | `dirty` | `dirty_tracked + untracked > 0` |
+| 15 | `dirty_known` | `0` 时第 11、12、14 列均为**未知** |
+| 16 | `git_reason` | 失败原因或补充说明（如 `detached HEAD`） |
+| 17 | 指纹前 16 位 | 完整值走 `format: "json"` |
+| 18 | `scope` | 恒为 `indexed_files` |
+
+> **契约变更**：0.2.0 起 list TSV 由 7 列扩为 18 列。按列号解析的旧消费方需要更新；按 JSON 字段名读取的不受影响。
 
 **`compare_trees`** 对比两棵**已经挂载**的树，任意一棵未挂载时报错 `project not mounted: <path>`：
 
@@ -134,10 +153,13 @@ compact 回执的第二行就是溯源摘要。指纹只显示前 16 位，需�
 
 ```text
 # compare_trees identical=0 same=186 differ=1 only_a=0 only_b=0 truncated=0
+# scope=indexed_files a_fingerprint=4650c16f61d81db3… a_head=a2e28b4283c887ed676cfd81fdb8ab17306d2d82 a_dirty=0 b_fingerprint=7177183f085b185b… b_head=- b_dirty=?
 D	controller/relay.go
 ```
 
-数据行的前缀中，`A` 表示只在 A 中存在，`B` 表示只在 B 中存在，`D` 表示两边都有但内容不同。
+第二行给出双方指纹前缀、HEAD 与 dirty 三态（`1` 有改动、`0` 干净、`?` 未知——无 git 或 `git status` 失败），HEAD 读不到时写 `-`。数据行的前缀中，`A` 表示只在 A 中存在，`B` 表示只在 B 中存在，`D` 表示两边都有但内容不同；路径中的反斜杠、制表、回车、换行会转义为 `\\`、`\t`、`\r`、`\n`，保证一个差异恰好一行。
+
+**快照一致性**：为避免两棵树交叉加锁造成死锁，`compare_trees` 逐棵取快照、取完即释放读锁。代价是两份快照不在同一时刻：若取 B 期间 A 被自动同步改动，结果会混合两个时间点。此时 `snapshot_consistent=false`，`snapshot_note` 说明原因，应重试。
 
 ### 产物溯源 inspect_artifact
 
@@ -147,7 +169,7 @@ D	controller/relay.go
 {"artifact_path":"/abs/new-api","candidates":["/abs/trees/baseline","/abs/trees/fixed"],"format":"json"}
 ```
 
-compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`），最后是 `note\t...` 行。JSON 给出完整值。
+compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`；`dirty` 取 `1`、`0` 或 `?`，`?` 表示候选的 `git status` 失败、脏状态未知），最后是 `note\t...` 行。JSON 中每个候选另有 `dirty_counts_known` 与 `git_reason`。JSON 给出完整值。
 
 **能证明**：二进制自报的提交与某棵候选树的 HEAD 一致，即该产物声称由这个提交构建。
 
@@ -164,7 +186,7 @@ compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=
 需要逐字节确认时，推荐按以下流程手工比对：
 
 1. **取产物（由用户完成）**：例如 `docker cp <容器>:/app/new-api ./new-api`。本工具不访问容器。
-2. **定位候选**：用 `inspect_artifact` 找到 `matched_tree`，确认 `vcs_modified="false"` 且该候选不 dirty。
+2. **定位候选**：用 `inspect_artifact` 找到 `matched_tree`，确认 `vcs_modified="false"` 且该候选的 dirty 为 `0`（不是 `?`——`?` 表示读不到脏状态，不能当作干净；工具会在 `notes` 中单独提示）。
 3. **同参数重建**：在该候选树上使用相同 Go 版本（`go_version`）、`-trimpath`、相同 `-ldflags` / `-tags` / `CGO_ENABLED` / `GOOS` / `GOARCH` 重新构建。可用 `go version -m` 查看原产物记录的 build 设置。
 4. **sha256 对比**：再次调用 `inspect_artifact`，或执行 `sha256sum`，比较两个产物的 `sha256`。相同才说明逐字节一致；不同则说明构建参数或源码仍有差异。
 

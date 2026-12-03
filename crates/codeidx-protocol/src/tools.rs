@@ -307,10 +307,26 @@ pub struct ProjectInfo {
     pub git_detected: bool,
     /// HEAD 完整提交哈希；未检出为空串。
     pub head: String,
-    /// 工作区是否有改动（dirty_tracked + untracked > 0）；git 未检出恒 false。
+    /// 分支名；detached HEAD 或读取失败为空串。
+    pub branch: String,
+    /// 已跟踪文件改动数；仅 `dirty_counts_known` 为 true 时有效。
+    pub dirty_tracked: u64,
+    /// 未跟踪文件数（逐文件计数）；仅 `dirty_counts_known` 为 true 时有效。
+    pub untracked: u64,
+    /// 是否为 git worktree add 挂出的联动工作树。
+    pub linked_worktree: bool,
+    /// 工作区是否有改动（dirty_tracked + untracked > 0）。
+    /// 仅当 `dirty_counts_known` 为 true 时有效；git 未检出或
+    /// `git status` 失败时恒 false，此时**不代表工作区干净**。
     pub dirty: bool,
-    /// 已索引文件内容指纹（sync 后重算，不过期）。
+    /// `git status` 是否成功执行。false 时 `dirty` 的 false 表示未知。
+    pub dirty_counts_known: bool,
+    /// git 读取失败原因或补充说明；完全正常为空串。
+    pub git_reason: String,
+    /// 已索引文件内容指纹（sync 后重算）。
     pub content_fingerprint: String,
+    /// 指纹覆盖范围；当前恒为 "indexed_files"。
+    pub fingerprint_scope: String,
 }
 
 /// list_mounted_projects 结果。
@@ -483,6 +499,7 @@ mod tests {
                 untracked: 0,
                 linked_worktree: false,
                 common_dir: String::new(),
+                dirty_counts_known: false,
                 reason: "not a git repository".into(),
             },
             content_fingerprint: "ab".repeat(32),
@@ -649,8 +666,15 @@ mod tests {
             vector_degraded_reason: String::new(),
             git_detected: false,
             head: String::new(),
+            branch: String::new(),
+            dirty_tracked: 0,
+            untracked: 0,
+            linked_worktree: false,
             dirty: false,
+            dirty_counts_known: false,
+            git_reason: String::new(),
             content_fingerprint: String::new(),
+            fingerprint_scope: "indexed_files".into(),
         })
         .unwrap();
         for key in [
@@ -829,8 +853,15 @@ mod tests {
                 vector_degraded_reason: String::new(),
                 git_detected: false,
                 head: String::new(),
+                branch: String::new(),
+                dirty_tracked: 0,
+                untracked: 0,
+                linked_worktree: false,
                 dirty: false,
+                dirty_counts_known: false,
+                git_reason: String::new(),
                 content_fingerprint: String::new(),
+                fingerprint_scope: "indexed_files".into(),
             }],
         });
         round_trip(&SearchResult {
@@ -890,15 +921,21 @@ pub struct GitProvenance {
     pub head: String,
     /// 分支名；detached HEAD 或读取失败为空串。
     pub branch: String,
-    /// 已跟踪文件的改动数（git status 非 "??" 行）。
+    /// 已跟踪文件的改动数；仅当 `dirty_counts_known` 为 true 时有效。
     pub dirty_tracked: u64,
-    /// 未跟踪文件数（git status "??" 行）。
+    /// 未跟踪文件数（逐个文件计数，未跟踪目录已展开）；
+    /// 仅当 `dirty_counts_known` 为 true 时有效。
     pub untracked: u64,
     /// 是否为 git worktree add 挂出的联动工作树。
     pub linked_worktree: bool,
     /// 主仓库 git 公共目录绝对路径；未知为空串。
     pub common_dir: String,
-    /// detected=false 的原因，或 detached HEAD 等补充说明；正常为空串。
+    /// `git status` 是否成功执行。为 false 时 `dirty_tracked` 与
+    /// `untracked` 的 0 表示**未知**，严禁解读为"工作区干净"；
+    /// 具体原因见 `reason`。
+    pub dirty_counts_known: bool,
+    /// detected=false 的原因、status 读取失败原因，或 detached HEAD 等
+    /// 补充说明（多条以 "; " 拼接）；完全正常时为空串。
     pub reason: String,
 }
 

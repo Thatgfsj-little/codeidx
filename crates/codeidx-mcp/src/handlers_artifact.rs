@@ -3,13 +3,24 @@
 //! 不依赖 ProjectManager：产物与候选树都直接按路径只读访问。
 //! compact 首行 `# inspect_artifact key=value ...`，字符串值用 JSON 引号；
 //! 其后候选逐行 TSV（match\tdirty\thead前12\tpath），最后 `note\t...` 行。
+//! dirty 列：1 有改动、0 干净、? 未知（git status 失败，不代表干净）。
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
 
-use codeidx_protocol::tools::{ArtifactReport, InspectArtifactParams};
+use crate::output::tsv_cell;
+use codeidx_protocol::tools::{ArtifactCandidate, ArtifactReport, InspectArtifactParams};
+
+/// 候选 dirty 列：无 git 或 status 失败时输出 "?"，避免把未知渲染成 0（干净）。
+fn dirty_cell(candidate: &ArtifactCandidate) -> &'static str {
+    match (candidate.dirty_counts_known, candidate.dirty) {
+        (false, _) => "?",
+        (true, true) => "1",
+        (true, false) => "0",
+    }
+}
 use codeidx_protocol::{ToolError, ToolPayload};
 
 use crate::handlers::parse_args;
@@ -29,21 +40,6 @@ pub fn inspect_artifact(args: &Value) -> Result<ToolPayload, ToolError> {
 /// 截取前 n 个字符（哈希为 ASCII，按字符截取即可安全处理异常输入）。
 fn prefix(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
-}
-
-/// TSV 单元格转义：反斜杠、制表、回车、换行。
-fn cell(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn json_str(text: &str) -> String {
@@ -69,14 +65,14 @@ pub(crate) fn compact(report: &ArtifactReport) -> String {
             out,
             "{}\t{}\t{}\t{}",
             candidate.r#match,
-            u8::from(candidate.dirty),
+            dirty_cell(candidate),
             prefix(&candidate.head, 12),
-            cell(&candidate.path),
+            tsv_cell(&candidate.path),
         )
         .expect("writing to String is infallible");
     }
     for note in &report.notes {
-        writeln!(out, "note\t{}", cell(note)).expect("writing to String is infallible");
+        writeln!(out, "note\t{}", tsv_cell(note)).expect("writing to String is infallible");
     }
     out
 }
@@ -106,6 +102,8 @@ mod tests {
                 git_detected: true,
                 head: "a2e28b4283c887ed676cfd81fdb8ab17306d2d82".into(),
                 dirty: true,
+                dirty_counts_known: true,
+                git_reason: String::new(),
                 r#match: "head".into(),
             }],
             notes: vec!["line1\nline2".into()],

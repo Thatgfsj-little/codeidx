@@ -58,7 +58,13 @@ pub struct ArtifactCandidate {
     /// 候选树 HEAD；读不到为空串。
     pub head: String,
     /// 候选树是否有未提交改动或未跟踪文件。
+    /// 仅当 `dirty_counts_known` 为 true 时有效；为 false 时此处的 false
+    /// 表示**未知**，不得解读为"候选树干净"。
     pub dirty: bool,
+    /// 候选树的 `git status` 是否成功执行。
+    pub dirty_counts_known: bool,
+    /// 候选树 git 读取失败原因或补充说明；完全正常为空串。
+    pub git_reason: String,
     /// 比对结论："head"（HEAD 等于 vcs_revision）、"none"（有 git 但不等）、"no_git"。
     pub r#match: String,
 }
@@ -143,6 +149,8 @@ mod tests {
             git_detected: true,
             head: "a".repeat(40),
             dirty: false,
+            dirty_counts_known: true,
+            git_reason: String::new(),
             r#match: "head".into(),
         };
         let value = serde_json::to_value(&candidate).unwrap();

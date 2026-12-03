@@ -195,6 +195,11 @@ pub fn inspect_artifact(
     for entry in &entries {
         if entry.r#match == "head" && entry.dirty {
             notes.push(format!("候选 HEAD 匹配但候选工作区 dirty：{}", entry.path));
+        } else if entry.r#match == "head" && !entry.dirty_counts_known {
+            notes.push(format!(
+                "候选 HEAD 匹配，但候选工作区状态未知（git status 失败），不能确认其干净：{}",
+                entry.path
+            ));
         }
     }
     if !info.vcs_revision.is_empty() && matched_tree.is_empty() && !candidates.is_empty() {
@@ -238,7 +243,10 @@ fn compare_candidates(
             path: path.clone(),
             git_detected: git.detected,
             head: git.head,
-            dirty: git.dirty_tracked > 0 || git.untracked > 0,
+            // status 读不到时保持 false，但由 dirty_counts_known 标注为未知。
+            dirty: git.dirty_counts_known && (git.dirty_tracked > 0 || git.untracked > 0),
+            dirty_counts_known: git.dirty_counts_known,
+            git_reason: git.reason.clone(),
             r#match: verdict.to_owned(),
         });
     }

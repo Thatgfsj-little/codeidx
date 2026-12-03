@@ -1,5 +1,28 @@
+use std::borrow::Cow;
+
 use codeidx_protocol::{ToolError, ToolPayload};
 use serde_json::Value;
+
+/// compact TSV 单元格转义（全部 compact 输出面共用，唯一实现）。
+///
+/// 反斜杠、制表、回车、换行分别写成 `\\` `\t` `\r` `\n`，保证一条记录
+/// 恰好一行、一个单元格不被拆列。无需转义时零拷贝返回原文。
+pub(crate) fn tsv_cell(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\\', '\t', '\r', '\n']) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            '\n' => escaped.push_str("\\n"),
+            _ => escaped.push(ch),
+        }
+    }
+    Cow::Owned(escaped)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputFormat {

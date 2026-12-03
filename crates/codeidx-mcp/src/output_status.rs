@@ -3,10 +3,10 @@
 //! Header string values use JSON quoting. TSV text cells escape backslash,
 //! tab, CR and LF as \\, \t, \r and \n; the lsps cell is a compact JSON array.
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use codeidx_lsp::Location;
+use crate::output::tsv_cell;
 use codeidx_protocol::tools::{
     MountReport, ProjectsReport, SyncReport, TreeProvenance, UnmountReport,
 };
@@ -30,33 +30,18 @@ fn provenance_line(prov: &TreeProvenance) -> String {
     };
     format!(
         "# provenance git={} head={} branch={} dirty_tracked={} untracked={} \
-         linked_worktree={} fingerprint={fingerprint}{ellipsis} files={} scope={} reason={reason}\n",
+         dirty_known={} linked_worktree={} fingerprint={fingerprint}{ellipsis} files={} \
+         scope={} reason={reason}\n",
         u8::from(prov.git.detected),
         prov.git.head,
         prov.git.branch,
         prov.git.dirty_tracked,
         prov.git.untracked,
+        u8::from(prov.git.dirty_counts_known),
         u8::from(prov.git.linked_worktree),
         prov.fingerprint_files,
         prov.fingerprint_scope,
     )
-}
-
-fn tsv_cell(text: &str) -> Cow<'_, str> {
-    if !text.contains(['\\', '\t', '\r', '\n']) {
-        return Cow::Borrowed(text);
-    }
-    let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => escaped.push_str("\\\\"),
-            '\t' => escaped.push_str("\\t"),
-            '\r' => escaped.push_str("\\r"),
-            '\n' => escaped.push_str("\\n"),
-            _ => escaped.push(ch),
-        }
-    }
-    Cow::Owned(escaped)
 }
 
 pub(crate) fn mount(report: &MountReport) -> String {
@@ -95,7 +80,10 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
     );
     for project in &report.projects {
         let lsps = serde_json::to_string(&project.lsps).expect("LSP names serialize");
-        // 追加溯源列：git / head / dirty / fingerprint（前 16 位，完整值走 JSON）。
+        // 追加溯源列：git / head / branch / dirty_tracked / untracked /
+        // linked_worktree / dirty / dirty_known / reason /
+        // fingerprint（前 16 位，完整值走 JSON）/ scope。
+        // dirty_known=0 时 dirty 与两个计数均表示"未知"，不是"干净"。
         let fingerprint: String = project
             .content_fingerprint
             .chars()
@@ -103,7 +91,7 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
             .collect();
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{lsps}\t{}\t{}\t{}\t{fingerprint}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{lsps}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{fingerprint}\t{}",
             tsv_cell(&project.path),
             project.files,
             project.symbols,
@@ -112,7 +100,14 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
             tsv_cell(&project.vector_degraded_reason),
             u8::from(project.git_detected),
             project.head,
+            tsv_cell(&project.branch),
+            project.dirty_tracked,
+            project.untracked,
+            u8::from(project.linked_worktree),
             u8::from(project.dirty),
+            u8::from(project.dirty_counts_known),
+            tsv_cell(&project.git_reason),
+            tsv_cell(&project.fingerprint_scope),
         )
         .expect("writing to String is infallible");
     }
@@ -205,6 +200,7 @@ mod tests {
                     untracked: 1,
                     linked_worktree: true,
                     common_dir: "/repo/.git".into(),
+                    dirty_counts_known: true,
                     reason: String::new(),
                 },
                 content_fingerprint: "0123456789abcdef".repeat(4),
@@ -220,6 +216,7 @@ mod tests {
                  mem_est_mb=0.25 vector=0 skipped_binary=6 skipped_oversize=7 skipped_unsupported=8 \
                  vector_degraded=1 vector_degraded_reason=\"model init failed:\\nno model\"\n\
                  # provenance git=1 head={head} branch=main dirty_tracked=2 untracked=1 \
+                 dirty_known=1 \
                  linked_worktree=1 fingerprint=0123456789abcdef… files=3 scope=indexed_files reason=\"\"\n"
             ),
         );
@@ -237,6 +234,7 @@ mod tests {
                 untracked: 0,
                 linked_worktree: false,
                 common_dir: String::new(),
+                dirty_counts_known: false,
                 reason: "fatal: not a git repository".into(),
             },
             content_fingerprint: "f".repeat(64),
@@ -245,7 +243,8 @@ mod tests {
         };
         assert_eq!(
             provenance_line(&prov),
-            "# provenance git=0 head= branch= dirty_tracked=0 untracked=0 linked_worktree=0 \
+            "# provenance git=0 head= branch= dirty_tracked=0 untracked=0 dirty_known=0 \
+             linked_worktree=0 \
              fingerprint=ffffffffffffffff… files=9 scope=indexed_files \
              reason=\"fatal: not a git repository\"\n"
         );
@@ -265,18 +264,32 @@ mod tests {
                 vector_degraded_reason: String::new(),
                 git_detected: true,
                 head: "d".repeat(40),
+                branch: "feat\tx".into(),
+                dirty_tracked: 2,
+                untracked: 3,
+                linked_worktree: true,
                 dirty: true,
+                dirty_counts_known: true,
+                git_reason: "detached HEAD".into(),
                 content_fingerprint: "e".repeat(64),
+                fingerprint_scope: "indexed_files".into(),
             }],
         };
         let text = projects(&report);
         let row = text.lines().nth(1).expect("one row");
         let cells: Vec<_> = row.split('\t').collect();
-        assert_eq!(cells.len(), 11);
-        assert_eq!(cells[7], "1");
-        assert_eq!(cells[8], "d".repeat(40));
-        assert_eq!(cells[9], "1");
-        assert_eq!(cells[10], "e".repeat(16));
+        assert_eq!(cells.len(), 18, "row: {row}");
+        assert_eq!(cells[7], "1", "git_detected");
+        assert_eq!(cells[8], "d".repeat(40), "head");
+        assert_eq!(cells[9], "feat\\tx", "branch is TSV-escaped");
+        assert_eq!(cells[10], "2", "dirty_tracked");
+        assert_eq!(cells[11], "3", "untracked");
+        assert_eq!(cells[12], "1", "linked_worktree");
+        assert_eq!(cells[13], "1", "dirty");
+        assert_eq!(cells[14], "1", "dirty_known");
+        assert_eq!(cells[15], "detached HEAD", "git_reason");
+        assert_eq!(cells[16], "e".repeat(16), "fingerprint prefix");
+        assert_eq!(cells[17], "indexed_files", "scope");
     }
 
     #[test]

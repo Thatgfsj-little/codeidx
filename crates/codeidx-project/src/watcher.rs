@@ -21,6 +21,8 @@ const MAX_PENDING_PATHS: usize = 4096;
 pub(crate) struct Changes {
     all: bool,
     paths: HashSet<PathBuf>,
+    /// 本批是否包含 git 元数据目录（gitdir / commondir / refs）的事件。
+    git: bool,
 }
 
 impl Changes {
@@ -46,6 +48,20 @@ impl Changes {
         self.all = true;
         self.paths.clear();
     }
+
+    /// 本批是否只有 git 元数据事件、没有任何源码事件。
+    fn git_only(&self) -> bool {
+        self.git && !self.all && self.paths.is_empty()
+    }
+}
+
+/// 事件路径是否落在 git 元数据目录内。
+fn in_git_dirs(event: &Event, git_dirs: &[PathBuf]) -> bool {
+    !event.paths.is_empty()
+        && event
+            .paths
+            .iter()
+            .all(|p| git_dirs.iter().any(|d| p.starts_with(d)))
 }
 
 /// 先注册监听，挂载扫描期间收到的事件会在上下文就绪后处理。
@@ -63,11 +79,18 @@ impl Subscription {
         let callback_pending = Arc::clone(&pending);
         let callback_wake = wake.clone();
         let watcher_error = |err| ToolError::new(format!("cannot watch {}: {err}", root.display()));
+        // HEAD / refs 变化（提交、切分支、linked worktree）不一定落在工作树里。
+        let git_dirs = crate::provenance::git_watch_dirs(root);
+        let callback_git_dirs = git_dirs.clone();
         let mut backend = notify::recommended_watcher(move |result: notify::Result<Event>| {
             let mut changes = callback_pending.lock().unwrap();
             match result {
                 Ok(event) if !event.need_rescan() && matches!(event.kind, EventKind::Access(_)) => {
                     return; // 读取源码产生的 access 事件不能触发下一轮扫描。
+                }
+                Ok(event) if !event.need_rescan() && in_git_dirs(&event, &callback_git_dirs) => {
+                    // git 元数据事件只要求刷新溯源，不触发源码复核。
+                    changes.git = true;
                 }
                 Ok(event) => changes.record(event),
                 Err(error) => {
@@ -81,6 +104,21 @@ impl Subscription {
         backend
             .watch(root, RecursiveMode::Recursive)
             .map_err(watcher_error)?;
+        for dir in &git_dirs {
+            // 位于工作树内的 .git 已被上面的递归监听覆盖，重复注册无害但多余。
+            if dir.starts_with(root) {
+                continue;
+            }
+            let mode = if dir.ends_with("refs") {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive // gitdir/commondir 只关心 HEAD 等顶层文件。
+            };
+            if let Err(error) = backend.watch(dir, mode) {
+                // 监听失败不阻断挂载：退化为仅在源码变化或手动 sync 时刷新 git。
+                tracing::warn!(dir = %dir.display(), %error, "cannot watch git metadata dir");
+            }
+        }
         Ok(Self {
             backend,
             wake,
@@ -119,10 +157,24 @@ impl Subscription {
                 if worker_stop.load(Ordering::Acquire) || !ctx.root.is_dir() {
                     continue;
                 }
+                if changes.git_only() {
+                    // 只刷新 git 身份；文件表未变，指纹无需重算。
+                    ctx.provenance.git = crate::provenance::git_provenance(&ctx.root);
+                    continue;
+                }
                 let started = Instant::now();
                 let present = walker::collect_with_counts(&ctx.root);
                 ctx.callflow_skipped = present.skipped_oversize as usize;
-                let report = sync::reconcile_changes(&mut ctx, present.files, started, |path| changes.contains(path));
+                // 自动同步由事件点名复核，不额外调用 git status 求脏文件清单：
+                // 每轮都跑会把大仓库的同步延迟拉高数百毫秒（见 README 性能说明）。
+                let no_force = std::collections::HashSet::new();
+                let report = sync::reconcile_changes(
+                    &mut ctx,
+                    present.files,
+                    started,
+                    |path| changes.contains(path),
+                    &no_force,
+                );
                 if report.failed > 0 {
                     tracing::warn!(root = %ctx.root.display(), failed = report.failed, "automatic sync incomplete");
                 }

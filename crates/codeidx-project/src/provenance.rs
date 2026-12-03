@@ -23,8 +23,13 @@ pub const FINGERPRINT_SCOPE: &str = "indexed_files";
 ///
 /// `--no-optional-locks`：禁止 git status 顺手刷新 .git/index。否则自动同步
 /// 每轮刷新溯源都会写 index → 触发监听事件 → 再次同步，形成自激循环。
+///
+/// 强制 `LC_ALL=C`、`LANG=C`：git 的 stderr 文案随系统 locale 变化（中文系统
+/// 上 reason 会是中文），会让输出不确定、消费方无法稳定匹配。固定为英文。
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(root)
@@ -53,6 +58,7 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
         untracked: 0,
         linked_worktree: false,
         common_dir: String::new(),
+        dirty_counts_known: false,
         reason: String::new(),
     };
     // 必须是工作树内部；裸仓库和普通目录都在这里被挡掉。
@@ -80,24 +86,33 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
     info.branch = match git(root, &["rev-parse", "--abbrev-ref", "HEAD"]) {
         Ok(name) if name != "HEAD" => name,
         Ok(_) => {
-            info.reason = "detached HEAD".into();
+            push_reason(&mut info.reason, "detached HEAD");
             String::new()
         }
         Err(reason) => {
-            info.reason = reason;
+            push_reason(&mut info.reason, &reason);
             String::new()
         }
     };
-    if let Ok(status) = git(root, &["status", "--porcelain", "--untracked-files=normal"]) {
-        for line in status.lines() {
-            if line.starts_with("??") {
-                info.untracked += 1;
-            } else if !line.trim().is_empty() {
-                info.dirty_tracked += 1;
-            }
+    // -z：NUL 分隔，文件名含换行也不会数错；--untracked-files=all：未跟踪
+    // 目录展开到逐个文件（normal 模式会把整个新目录折叠成一行）。
+    match git(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    ) {
+        Ok(status) => {
+            let (tracked, untracked) = count_porcelain_z(&status);
+            info.dirty_tracked = tracked;
+            info.untracked = untracked;
+            info.dirty_counts_known = true;
         }
-    } else {
-        info.reason = "git status unavailable: dirty counts unknown".into();
+        Err(reason) => {
+            // 计数保持 0 但 dirty_counts_known=false：0 表示"未知"而非"干净"。
+            push_reason(
+                &mut info.reason,
+                &format!("git status unavailable, dirty counts unknown: {reason}"),
+            );
+        }
     }
     // linked worktree 判定：git-common-dir 与 git-dir 不同即为挂载出来的工作树。
     if let (Ok(common), Ok(own)) = (
@@ -111,6 +126,104 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
         info.common_dir = common;
     }
     info
+}
+
+/// git 认定内容已改动的已跟踪文件（相对工作树根的路径）。
+///
+/// 手动 `sync_project` 的 mtime+size 快筛有一个盲区：等长改写并把 mtime
+/// 还原成原值时两项都没变，哈希不会被复核，指纹因此停留在旧值。git 自身
+/// 按内容比对索引，能看出这类改动，于是用它的结论强制复核这些路径。
+///
+/// 只取已跟踪文件（跳过 `??` 未跟踪项，它们由 walker 的新增路径处理）；
+/// 重命名取新路径。git 不可用或非仓库时返回空集合，调用方退化为纯快筛。
+pub fn dirty_tracked_paths(root: &Path) -> std::collections::HashSet<String> {
+    let mut paths = std::collections::HashSet::new();
+    let Ok(status) = git(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+    ) else {
+        return paths;
+    };
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(entry) = fields.next() {
+        let Some(code) = entry.get(..2) else { continue };
+        // 记录格式 "XY <path>"：码位之后是一个空格，再是路径。
+        let path = entry.get(3..).unwrap_or("");
+        if code == "!!" {
+            continue;
+        }
+        if code.contains('R') || code.contains('C') {
+            fields.next(); // 跳过原路径字段，只复核新路径。
+        }
+        if !path.is_empty() {
+            paths.insert(path.to_owned());
+        }
+    }
+    paths
+}
+
+/// 自动同步需要额外监听的 git 目录。
+///
+/// 工作树根目录的递归监听覆盖不了两种情况：
+/// 1. linked worktree 的 `.git` 是指向别处 gitdir 的文件；
+/// 2. 主仓库的 refs 位于 common dir，提交只写 refs，不动工作树。
+/// 返回 (gitdir, commondir, commondir/refs)，去重后由调用方监听；
+/// 读不到时返回空 Vec，调用方据此退化为仅监听工作树。
+pub fn git_watch_dirs(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for args in [
+        ["rev-parse", "--path-format=absolute", "--git-dir"],
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ] {
+        if let Ok(dir) = git(root, &args) {
+            let path = std::path::PathBuf::from(&dir);
+            if path.is_dir() && !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+    }
+    // refs 嵌在 common dir 下，提交分支只更新 refs/heads/<branch>，
+    // 因此 refs 需要递归监听（objects 不监听：体积大、与 HEAD 无关）。
+    if let Some(common) = dirs.last().cloned() {
+        let refs = common.join("refs");
+        if refs.is_dir() {
+            dirs.push(refs);
+        }
+    }
+    dirs
+}
+
+/// 多个原因用 "; " 拼接，避免后出现的原因覆盖先出现的（如 detached HEAD）。
+fn push_reason(reason: &mut String, extra: &str) {
+    if !reason.is_empty() {
+        reason.push_str("; ");
+    }
+    reason.push_str(extra);
+}
+
+/// 解析 `git status --porcelain=v1 -z` 输出，返回 (已跟踪改动数, 未跟踪文件数)。
+///
+/// 每条记录为 "XY <path>"；重命名/复制（X 或 Y 为 R/C）后面还跟一个
+/// 原路径字段，必须跳过，否则会被误数成另一条改动。
+pub(crate) fn count_porcelain_z(status: &str) -> (u64, u64) {
+    let mut tracked = 0u64;
+    let mut untracked = 0u64;
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(entry) = fields.next() {
+        let code = entry.get(..2).unwrap_or("");
+        if code == "??" {
+            untracked += 1;
+            continue;
+        }
+        if code == "!!" {
+            continue; // 被忽略的文件，不算改动。
+        }
+        tracked += 1;
+        if code.contains('R') || code.contains('C') {
+            fields.next();
+        }
+    }
+    (tracked, untracked)
 }
 
 /// 已索引文件内容指纹：对 (rel_path, blake3) 按路径排序后再整体哈希一次。
@@ -141,6 +254,7 @@ pub fn git_unavailable(reason: &str) -> GitProvenance {
         untracked: 0,
         linked_worktree: false,
         common_dir: String::new(),
+        dirty_counts_known: false,
         reason: reason.to_owned(),
     }
 }

@@ -181,8 +181,17 @@ impl ProjectManager {
                     vector_degraded_reason: ctx.vector_degraded_reason.clone(),
                     git_detected: git.detected,
                     head: git.head.clone(),
-                    dirty: git.detected && git.dirty_tracked + git.untracked > 0,
+                    branch: git.branch.clone(),
+                    dirty_tracked: git.dirty_tracked,
+                    untracked: git.untracked,
+                    linked_worktree: git.linked_worktree,
+                    dirty: git.detected
+                        && git.dirty_counts_known
+                        && git.dirty_tracked + git.untracked > 0,
+                    dirty_counts_known: git.dirty_counts_known,
+                    git_reason: git.reason.clone(),
                     content_fingerprint: ctx.provenance.content_fingerprint.clone(),
+                    fingerprint_scope: ctx.provenance.fingerprint_scope.clone(),
                 }
             })
             .collect();
@@ -215,10 +224,31 @@ impl ProjectManager {
         max_items: Option<u32>,
     ) -> Result<CompareTreesReport, ToolError> {
         let max_items = compare::clamp_max_items(max_items);
-        // 逐个取快照后立刻释放读锁：同一棵树对比自身时也不重复持锁。
-        let a = compare::Snapshot::of(&self.callflow_context(path_a)?.read().unwrap());
+        // 逐个取快照后立刻释放读锁：同一棵树对比自身时也不重复持锁，
+        // 也不存在两棵树交叉加锁的死锁。代价是两份快照不在同一时刻，
+        // 因此取完 B 后复核 A：A 在此期间被自动同步改过则如实标注。
+        let ctx_a = self.callflow_context(path_a)?;
+        let a = compare::Snapshot::of(&ctx_a.read().unwrap());
         let b = compare::Snapshot::of(&self.callflow_context(path_b)?.read().unwrap());
-        Ok(compare::compare(&a, &b, max_items))
+        let consistency = {
+            let now = ctx_a.read().unwrap();
+            let fingerprint_moved = now.provenance.content_fingerprint != a.fingerprint;
+            let head_moved = now.provenance.git.head != a.git.head;
+            if fingerprint_moved || head_moved {
+                compare::Consistency {
+                    consistent: false,
+                    note: "tree A changed (auto-sync) while snapshotting tree B; \
+                           result mixes two points in time, retry compare_trees"
+                        .into(),
+                }
+            } else {
+                compare::Consistency {
+                    consistent: true,
+                    note: String::new(),
+                }
+            }
+        };
+        Ok(compare::compare(&a, &b, max_items, consistency))
     }
 
     pub(crate) fn callflow_context(

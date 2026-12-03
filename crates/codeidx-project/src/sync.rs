@@ -30,21 +30,27 @@ fn push_failed(list: &mut Vec<String>, truncated: &mut bool, rel: String) {
     }
 }
 
-/// 对已挂载上下文执行一次增量同步。
+/// 对已挂载上下文执行一次增量同步（手动 sync_project）。
+///
+/// 手动触发时视作用户要求确切结果：除 mtime+size 快筛外，还向 git 问一次
+/// 已跟踪的脏文件清单并强制复核，堵住"等长改写 + 还原 mtime"的盲区。
 pub(crate) fn reconcile(
     ctx: &mut ProjectContext,
     present: Vec<SourceFile>,
     started: Instant,
 ) -> SyncReport {
-    reconcile_changes(ctx, present, started, |_| false)
+    let force = crate::provenance::dirty_tracked_paths(&ctx.root);
+    reconcile_changes(ctx, present, started, |_| false, &force)
 }
 
 /// 监听点名的路径也需要复核内容，覆盖同秒同大小的原子替换。
+/// `force_rehash`：无论快筛结果如何都复核的相对路径集合。
 pub(crate) fn reconcile_changes(
     ctx: &mut ProjectContext,
     present: Vec<SourceFile>,
     started: Instant,
     changed: impl Fn(&Path) -> bool,
+    force_rehash: &std::collections::HashSet<String>,
 ) -> SyncReport {
     // ---- 三分类（纯内存比对，无 IO）----
     let present_map: HashMap<&str, &SourceFile> = present
@@ -58,7 +64,11 @@ pub(crate) fn reconcile_changes(
         match ctx.files.get(&sf.rel_path) {
             None => added.push(sf),
             Some(rec) => {
-                if rec.mtime != sf.mtime || rec.size != sf.size || changed(&sf.abs) {
+                if rec.mtime != sf.mtime
+                    || rec.size != sf.size
+                    || changed(&sf.abs)
+                    || force_rehash.contains(sf.rel_path.as_str())
+                {
                     candidates.push(sf);
                 }
             }

@@ -28,6 +28,12 @@ pub(crate) struct Snapshot {
     pub git: GitProvenance,
 }
 
+/// 快照一致性：两份快照之间树 A 是否被自动同步改动过。
+pub(crate) struct Consistency {
+    pub consistent: bool,
+    pub note: String,
+}
+
 impl Snapshot {
     pub(crate) fn of(ctx: &ProjectContext) -> Snapshot {
         Snapshot {
@@ -57,7 +63,12 @@ fn cut(mut list: Vec<String>, max_items: usize) -> (Vec<String>, bool) {
 }
 
 /// 对比两棵树的快照。列表已按字典序（BTreeMap 遍历顺序）。
-pub(crate) fn compare(a: &Snapshot, b: &Snapshot, max_items: usize) -> CompareTreesReport {
+pub(crate) fn compare(
+    a: &Snapshot,
+    b: &Snapshot,
+    max_items: usize,
+    consistency: Consistency,
+) -> CompareTreesReport {
     let mut only_a: Vec<String> = Vec::new();
     let mut differ: Vec<String> = Vec::new();
     let mut same_total = 0u64;
@@ -97,6 +108,8 @@ pub(crate) fn compare(a: &Snapshot, b: &Snapshot, max_items: usize) -> CompareTr
         truncated: cut_a || cut_b || cut_d,
         max_items: max_items as u64,
         scope: FINGERPRINT_SCOPE.to_owned(),
+        snapshot_consistent: consistency.consistent,
+        snapshot_note: consistency.note,
         git_a: a.git.clone(),
         git_b: b.git.clone(),
     }
@@ -106,6 +119,13 @@ pub(crate) fn compare(a: &Snapshot, b: &Snapshot, max_items: usize) -> CompareTr
 mod tests {
     use super::*;
     use crate::provenance::git_unavailable;
+
+    fn ok_consistency() -> Consistency {
+        Consistency {
+            consistent: true,
+            note: String::new(),
+        }
+    }
 
     fn snap(root: &str, pairs: &[(&str, &str)]) -> Snapshot {
         let hashes: BTreeMap<String, String> = pairs
@@ -125,7 +145,7 @@ mod tests {
     fn identical_trees_report_no_difference() {
         let a = snap("/a", &[("src/a.rs", "h1"), ("src/b.rs", "h2")]);
         let b = snap("/b", &[("src/a.rs", "h1"), ("src/b.rs", "h2")]);
-        let report = compare(&a, &b, MAX_ITEMS_DEFAULT);
+        let report = compare(&a, &b, MAX_ITEMS_DEFAULT, ok_consistency());
         assert!(report.identical);
         assert_eq!(report.same_total, 2);
         assert_eq!(report.differ_total, 0);
@@ -147,7 +167,7 @@ mod tests {
             ],
         );
         let b = snap("/b", &[("z.rs", "h"), ("a.rs", "h2"), ("only_b.rs", "y")]);
-        let report = compare(&a, &b, MAX_ITEMS_DEFAULT);
+        let report = compare(&a, &b, MAX_ITEMS_DEFAULT, ok_consistency());
         assert!(!report.identical);
         assert_eq!(report.same_total, 1, "z.rs 相同");
         assert_eq!(report.differ, vec!["a.rs".to_string()]);
@@ -174,7 +194,7 @@ mod tests {
             .collect();
         let a = snap("/a", &pairs);
         let b = snap("/b", &[]);
-        let report = compare(&a, &b, 5);
+        let report = compare(&a, &b, 5, ok_consistency());
         assert_eq!(report.only_a.len(), 5);
         assert_eq!(report.only_a_total, 30);
         assert!(report.truncated);
@@ -194,7 +214,7 @@ mod tests {
     /// 空树对空树：identical=true 但 same_total=0（空集合不是证据）。
     #[test]
     fn empty_trees_are_identical_with_zero_evidence() {
-        let report = compare(&snap("/a", &[]), &snap("/b", &[]), MAX_ITEMS_DEFAULT);
+        let report = compare(&snap("/a", &[]), &snap("/b", &[]), MAX_ITEMS_DEFAULT, ok_consistency());
         assert!(report.identical);
         assert_eq!(report.same_total, 0);
     }
