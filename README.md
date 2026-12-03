@@ -78,7 +78,32 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 1	27-32	15.98	"unicorn_marker_fn"	"pub fn unicorn_marker_fn(cfg: &GoldConfig) -> String {…"
 ```
 
-结果按文件分组，保留全局排名、行范围、分数和代码片段。正文位于 `content[0].text`，省略 `format` 时只返回 `compact` 正文。需要 JSON 或 Markdown 展示时，分别显式传 `format: "json"` 或 `format: "md"`。`tools/list` 一次返回全部 13 个工具。挂载后可直接调用任意查询工具。
+### 控制索引范围
+
+挂载默认索引项目内所有受支持语言的源文件，并遵循 `.gitignore`、`.ignore` 与 `.git/info/exclude`；`.git`、`node_modules`、`target`、`build`、`dist`、`.next`、`venv`、`__pycache__`、`.agent-index` 这些目录一律整棵剪枝，超过 512 KB 的文件和含 NUL 的二进制也不入索引。
+
+需要进一步收窄时，在项目根放一个 `.codeidxignore`，语法与 `.gitignore` 相同，但只影响 codeidx 的索引范围，不改变 git 的行为。它的优先级高于 `.gitignore`，所以可以用 `!` 把 git 忽略掉的文件重新纳入索引：
+
+```gitignore
+# 搜索自己的仓库时，测试夹具和脚本往往是噪声
+tests/fixtures/
+scripts/
+
+# 但这个由构建生成、被 .gitignore 排除的文件仍要能搜到
+!src/generated_api.rs
+```
+
+没有这个文件时不排除任何额外内容：索引照常全量建立，**是否收窄由你决定**。
+
+### 符号定位
+
+`read_symbol` 的 `file_path` 可以省略。只给 `path` 与 `symbol_name` 时在全项目按名查找，唯一命中直接返回实现；同名符号存在多处定义时报错并逐行列出 `file:line`，补上 `file_path` 再查即可：
+
+```json
+{"path":"/absolute/path/to/repo","symbol_name":"parse_config"}
+```
+
+结果按文件分组，保留全局排名、行范围、分数和代码片段。正文位于 `content[0].text`，省略 `format` 时只返回 `compact` 正文。需要 JSON 或 Markdown 展示时，分别显式传 `format: "json"` 或 `format: "md"`。`tools/list` 一次返回全部 14 个工具。挂载后可直接调用任意查询工具。
 
 搜索结果是文本片段，可能包含注释；`symbol` 是块的归属，不证明本次查询命中了定义。请用文件大纲或 LSP 复核。`read_symbol` 遇到同一文件的同名定义会报歧义，不会任选一条。
 
