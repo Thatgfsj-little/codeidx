@@ -61,6 +61,14 @@ pub(crate) fn compare(report: &CompareTreesReport) -> String {
         dirty_flag(&report.git_b),
     )
     .expect("writing to String is infallible");
+    if !report.snapshot_consistent {
+        writeln!(
+            out,
+            "# snapshot_consistent=0 snapshot_note={}",
+            serde_json::to_string(&report.snapshot_note).expect("snapshot note serializes"),
+        )
+        .expect("writing to String is infallible");
+    }
     // 数据行：每行 <D|A|B>\t<path>（路径已转义）。
     for (tag, paths) in [
         ("A", &report.only_a),
@@ -68,8 +76,7 @@ pub(crate) fn compare(report: &CompareTreesReport) -> String {
         ("D", &report.differ),
     ] {
         for path in paths {
-            writeln!(out, "{tag}\t{}", tsv_cell(path))
-                .expect("writing to String is infallible");
+            writeln!(out, "{tag}\t{}", tsv_cell(path)).expect("writing to String is infallible");
         }
     }
     out
@@ -142,6 +149,41 @@ mod tests {
     }
 
     /// git status 失败（detected=true 但计数未知）时 dirty 必须渲染为 "?"。
+    #[test]
+    fn compact_compare_reports_inconsistent_snapshot() {
+        let report = CompareTreesReport {
+            path_a: "/a".into(),
+            path_b: "/b".into(),
+            identical: true,
+            fingerprint_a: String::new(),
+            fingerprint_b: String::new(),
+            only_a: vec![],
+            only_b: vec![],
+            differ: vec![],
+            only_a_total: 0,
+            only_b_total: 0,
+            differ_total: 0,
+            same_total: 0,
+            truncated: false,
+            max_items: 20,
+            scope: "indexed_files".into(),
+            snapshot_consistent: false,
+            snapshot_note: "changed\twhile\nreading".into(),
+            git_a: zero_git(),
+            git_b: zero_git(),
+        };
+        let text = compare(&report);
+        assert!(
+            text.contains("# snapshot_consistent=0 snapshot_note=\"changed\\twhile\\nreading\""),
+            "{text:?}"
+        );
+        assert_eq!(
+            text.lines().count(),
+            3,
+            "warning is escaped to exactly one row"
+        );
+    }
+
     #[test]
     fn compact_compare_unknown_dirty_is_not_clean() {
         let mut git = zero_git();

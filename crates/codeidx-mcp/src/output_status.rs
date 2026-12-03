@@ -5,8 +5,8 @@
 
 use std::fmt::Write as _;
 
-use codeidx_lsp::Location;
 use crate::output::tsv_cell;
+use codeidx_lsp::Location;
 use codeidx_protocol::tools::{
     MountReport, ProjectsReport, SyncReport, TreeProvenance, UnmountReport,
 };

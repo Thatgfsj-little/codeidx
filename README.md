@@ -107,15 +107,15 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 
 同一份代码常有多个副本：主仓、`git worktree`、手工拷贝、别人发来的压缩包。`mount_project` 的回执和 `list_mounted_projects` 会说明当前挂载的是哪一份。
 
-- **git 身份**：用只读 `git` 命令读取（`rev-parse`、`status --porcelain=v1 -z --untracked-files=all`，带 `--no-optional-locks`，不写 `.git/index`；固定 `LC_ALL=C` 使 `reason` 不随系统语言变化），得到 HEAD、分支、已跟踪改动数 `dirty_tracked`、未跟踪文件数 `untracked`（逐个文件计数，未跟踪目录会展开），以及是否为 linked worktree。目录不是 git 工作树、没有 git 或还没有提交时，`detected=false`，`reason` 写明原因。**读不到不等于干净**，这时只能参考内容指纹。
-- **`dirty_counts_known`**：`git status` 本身可能失败（例如 `.git/index` 损坏），此时 HEAD 仍读得到但脏状态读不到。这个字段为 `false` 时，`dirty_tracked`、`untracked` 的 `0` 和 `dirty` 的 `false` 一律表示**未知**，不表示工作区干净；原因见 `reason`。compact 输出中：mount 溯源行与 list TSV 给出 `dirty_known=0` / `dirty_known` 列为 `0`；`compare_trees` 第二行和 `inspect_artifact` 候选行的 dirty 直接渲染为 `?`。
+- **git 身份**：用只读 `git` 命令读取（`rev-parse`、`status --porcelain=v1 -z --untracked-files=all`，带 `--no-optional-locks`，不写 `.git/index`；固定 `LC_ALL=C` 使 `reason` 不随系统语言变化，清除可能指向其他仓库的进程 Git 环境变量，禁用候选目录的 fsmonitor hook 及缺失对象的隐式网络抓取），得到 HEAD、分支、已跟踪改动数 `dirty_tracked`、未跟踪文件数 `untracked`（逐个文件计数，未跟踪目录会展开），以及是否为 linked worktree。目录不是 git 工作树、没有 git 或还没有提交时，`detected=false`，`reason` 写明原因。**读不到不等于干净**，这时只能参考内容指纹。
+- **`dirty_counts_known`**：`git status` 本身可能失败（例如 `.git/index` 损坏），此时 HEAD 仍读得到但脏状态读不到。这个字段为 `false` 时，`dirty_tracked`、`untracked` 的 `0` 和 `dirty` 的 `false` 一律表示**未知**，不表示工作区干净；原因见 `reason`。Git index 中存在 `assume-unchanged` / `skip-worktree` 标记，或无法读取这些标记时，也会标为未知，避免把 Git 隐藏的改动称作干净。compact 输出中：mount 溯源行与 list TSV 给出 `dirty_known=0` / `dirty_known` 列为 `0`；`compare_trees` 第二行和 `inspect_artifact` 候选行的 dirty 直接渲染为 `?`。
 - **内容指纹** `content_fingerprint`：先按相对路径排序，再把每个已索引文件的 `(相对路径, blake3)` 一起做一次 blake3。`fingerprint_scope` 恒为 `indexed_files`，walker 跳过的二进制、超过 512KB 的文件、不支持的语言和忽略的目录都不参与计算。`sync_project` 及自动同步之后会重新计算指纹和 git 状态，读到的不是挂载时的旧值。
 
-  刷新的覆盖范围有明确边界：自动同步靠文件系统事件与 mtime+size 快筛定位变更，**等长改写并把 mtime 还原成原值**时两个判据都不变，这类改动只有手动 `sync_project` 才能发现——手动同步会额外向 git 查询已跟踪的脏文件清单并强制复核哈希。若目录不是 git 仓库，这个兜底不可用，此时请以 `compare_trees` 或重新 `mount_project` 为准。HEAD 变化（提交、切分支）不改动工作树，因此除工作树外还监听 git 的 gitdir / commondir / refs，linked worktree（`.git` 是文件）同样生效。
+  刷新的覆盖范围有明确边界：自动同步靠文件系统事件与 mtime+size 快筛定位变更，**等长改写并把 mtime 还原成原值**时两个判据都不变，这类改动请手动调用 `sync_project`：手动同步会逐个复核哈希，而不是依赖可能忽略改动的 Git 状态清单。即使目录不是 Git 仓库，手动同步也会逐个复核已索引文件的哈希；`compare_trees` 比较的是索引快照，本身不重新读取磁盘。HEAD 变化（提交、切分支）不改动工作树，因此除工作树外还监听 git 的 gitdir / commondir / refs，linked worktree（`.git` 是文件）同样生效。
 
 | 结论 | 能证明 | 不能证明 |
 |---|---|---|
-| 指纹相同 | 已索引源码的路径集合和每个文件的内容完全相同，与目录位置和 git 状态无关 | 整个目录逐字节相同，因为未索引的配置、资源和二进制可能不同；也不能证明两份代码来自同一个提交 |
+| 指纹相同 | 已索引快照中的路径集合和每个文件的内容相同，与目录位置和 git 状态无关（以哈希比对为依据） | 整个目录逐字节相同，因为未索引的配置、资源和二进制可能不同；也不能证明两份代码来自同一个提交 |
 | 指纹不同 | 至少一个已索引文件的内容不同，或者有文件新增、删除、重命名 | 具体哪里不同。要定位差异，请用 `compare_trees` |
 | HEAD 相同 | 两份代码基于同一个提交 | 工作区内容相同。还要看 `dirty_tracked` 和 `untracked`，或者直接比较指纹 |
 
@@ -159,17 +159,19 @@ D	controller/relay.go
 
 第二行给出双方指纹前缀、HEAD 与 dirty 三态（`1` 有改动、`0` 干净、`?` 未知——无 git 或 `git status` 失败），HEAD 读不到时写 `-`。数据行的前缀中，`A` 表示只在 A 中存在，`B` 表示只在 B 中存在，`D` 表示两边都有但内容不同；路径中的反斜杠、制表、回车、换行会转义为 `\\`、`\t`、`\r`、`\n`，保证一个差异恰好一行。
 
-**快照一致性**：为避免两棵树交叉加锁造成死锁，`compare_trees` 逐棵取快照、取完即释放读锁。代价是两份快照不在同一时刻：若取 B 期间 A 被自动同步改动，结果会混合两个时间点。此时 `snapshot_consistent=false`，`snapshot_note` 说明原因，应重试。
+**快照一致性**：为避免两棵树交叉加锁造成死锁，`compare_trees` 逐棵取快照、取完即释放读锁。代价是两份快照不在同一时刻：若取 B 期间 A 被自动同步改动，结果会混合两个时间点。此时 `snapshot_consistent=false`，`snapshot_note` 说明原因，应重试；compact 也会追加一行同名警告。它不证明磁盘内容与索引实时一致，必要时先手动同步。
 
 ### 产物溯源 inspect_artifact
 
-`inspect_artifact` 回答"这个二进制是用哪棵源码树的哪个提交构建的"。它只读打开产物，计算大小、流式 sha256、按魔数识别 ELF / Mach-O / PE，并自行解析 Go 1.18+ 的 buildinfo（`go version`、主模块、`vcs.revision`、`vcs.time`、`vcs.modified`）。再对 `candidates`（最多 32 个目录，无需先挂载）读取 git HEAD 与工作区状态，HEAD 等于 `vcs.revision` 的第一个候选写入 `matched_tree`，命中多个时在 `notes` 中全部列出。工具**不执行产物**，不调用 go 工具链，不访问网络或 docker。
+`inspect_artifact` 回答"这个二进制是用哪棵源码树的哪个提交构建的"。它只读打开产物，计算大小、流式 sha256、按魔数识别 ELF / Mach-O / PE，并自行解析 Go 1.18+ 的 buildinfo（`go version`、主模块、`vcs.revision`、`vcs.time`、`vcs.modified`）。再对 `candidates`（最多 32 个目录，无需先挂载）读取 git HEAD 与工作区状态，HEAD 等于 `vcs.revision` 的第一个候选写入 `matched_tree`，命中多个时在 `notes` 中全部列出。工具**不执行产物**，不调用 go 工具链，不访问网络或 docker。产物必须为普通文件；扫描硬上限为 2 GiB，超限时不做哈希或 buildinfo 扫描，`format="unknown"`、`sha256=""`、`found=false`，并在 `notes` 明确说明扫描与 sha256 已跳过（不是空文件的哈希）。哈希、大小与 buildinfo 均取自同一次读取的字节流；这不保证读取期间被原地改写的文件具有原子快照。
 
 ```json
 {"artifact_path":"/abs/new-api","candidates":["/abs/trees/baseline","/abs/trees/fixed"],"format":"json"}
 ```
 
-compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`；`dirty` 取 `1`、`0` 或 `?`，`?` 表示候选的 `git status` 失败、脏状态未知），最后是 `note\t...` 行。JSON 中每个候选另有 `dirty_counts_known` 与 `git_reason`。JSON 给出完整值。
+匹配仅说明自报提交一致，不证明源码树是产物的实际构建来源。
+
+compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`；`dirty` 取 `1`、`0` 或 `?`，`?` 表示候选的 Git 脏状态未知（例如 status 失败或存在隐藏改动的 index 标记）），最后是 `note\t...` 行。JSON 中每个候选另有 `dirty_counts_known` 与 `git_reason`。JSON 给出完整值。
 
 **能证明**：二进制自报的提交与某棵候选树的 HEAD 一致，即该产物声称由这个提交构建。
 
@@ -179,7 +181,7 @@ compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=
 - 候选树自身 dirty：HEAD 相同，但当前工作区内容已经偏离该提交；
 - `-buildvcs=false` 或在无 `.git` 的目录中构建：没有 `vcs.revision`，此时 `matched_tree` 恒为空串，工具不做任何猜测匹配，只能比对依赖或做可复现构建；
 - 构建参数不同（`-ldflags`、`-tags`、`CGO_ENABLED`、工具链版本）：同一提交也会得到不同的二进制；
-- buildinfo 是二进制自报信息，可以被篡改，它不是签名。
+- buildinfo 是二进制自报信息，可以被篡改，它不是签名。每次匹配都会在 `notes` 固定提示此风险，建议通过可复现构建和 sha256 再确认。畸形或重复的 `vcs.revision` 设置会被忽略并说明原因，禁止拿多余字段或无效哈希匹配候选。
 
 旧版（Go 1.17 及更早）的指针式 buildinfo 不解析，会在 `notes` 中报告 `legacy buildinfo format not supported`。
 

@@ -10,13 +10,13 @@
 //!   构建参数不同都会写进 notes。
 //!
 //! 内存策略：**流式**单遍扫描（1 MiB 块 + 13 字节重叠，兼容跨块魔数），
-//! 同一遍里增量喂 sha256；只有定位到魔数后才按偏移 seek 读一个
-//! 不超过 [`SEGMENT_WINDOW`] 的窗口来解析字符串区。
+//! 同一遍里增量喂 sha256；定位到魔数后保留不超过 [`SEGMENT_WINDOW`]
+//! 的解析窗口，保证元数据来自同一次读取的字节流。
 //! 因此峰值内存与文件大小无关（不 mmap、不整文件进内存），
 //! 代价是 modinfo 超过窗口时只能如实报告截断。
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::Path;
 
 use codeidx_protocol::tools::{
@@ -35,6 +35,9 @@ const OVERLAP: usize = BUILDINFO_MAGIC.len() - 1;
 
 /// 定位到魔数后读取的解析窗口上限（8 MiB，足够容纳超大 modinfo）。
 pub const SEGMENT_WINDOW: usize = 8 * 1024 * 1024;
+
+/// 最大允许扫描产物大小；超过后跳过整文件扫描，避免不可信路径触发无界 I/O。
+pub const MAX_ARTIFACT_SCAN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 候选超限提示。
 fn too_many_candidates(count: usize) -> String {
@@ -69,22 +72,58 @@ struct ScanResult {
     size: u64,
     sha256: String,
     format: &'static str,
-    magic_at: Option<u64>,
+    buildinfo: Option<Vec<u8>>,
+    skipped_note: Option<String>,
 }
 
 /// 流式扫描：一次读文件，同时算 sha256 并定位第一个 16 字节对齐的魔数。
-fn scan(path: &Path) -> std::io::Result<ScanResult> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
+fn scan(file: &mut impl Read, metadata_size: u64) -> std::io::Result<ScanResult> {
+    if metadata_size > MAX_ARTIFACT_SCAN_BYTES {
+        return Ok(ScanResult {
+            size: metadata_size,
+            sha256: String::new(),
+            format: "unknown",
+            buildinfo: None,
+            skipped_note: Some(format!(
+                "artifact exceeds {MAX_ARTIFACT_SCAN_BYTES} bytes, buildinfo scan skipped (sha256 skipped)"
+            )),
+        });
+    }
+    let mut size = 0u64;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK + OVERLAP];
     let mut carry = 0usize; // 上一块尾部保留的字节数
     let mut base = 0u64; // buf[0] 在文件中的绝对偏移
-    let mut magic_at: Option<u64> = None;
+    let mut buildinfo: Option<Vec<u8>> = None;
     let mut format: &'static str = "unknown";
     let mut first_chunk = true;
     loop {
-        let read = read_fully(&mut file, &mut buf[carry..])?;
+        let remaining = MAX_ARTIFACT_SCAN_BYTES.saturating_sub(size);
+        let capacity = (buf.len() - carry).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let read = read_fully(file, &mut buf[carry..carry + capacity])?;
+        size = size
+            .checked_add(read as u64)
+            .ok_or_else(|| std::io::Error::other("artifact size overflow"))?;
+        if size == MAX_ARTIFACT_SCAN_BYTES {
+            let mut probe = [0u8; 1];
+            let more = loop {
+                match file.read(&mut probe) {
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => break result?,
+                }
+            };
+            if more > 0 {
+                return Ok(ScanResult {
+                    size: size.saturating_add(more as u64),
+                    sha256: String::new(),
+                    format: "unknown",
+                    buildinfo: None,
+                    skipped_note: Some(format!(
+                        "artifact exceeds {MAX_ARTIFACT_SCAN_BYTES} bytes, buildinfo scan skipped (sha256 skipped)"
+                    )),
+                });
+            }
+        }
         if read == 0 && carry == 0 {
             break;
         }
@@ -95,29 +134,32 @@ fn scan(path: &Path) -> std::io::Result<ScanResult> {
             format = detect_format(&buf[..filled]);
             first_chunk = false;
         }
-        if magic_at.is_none() {
-            if let Some(offset) = artifact_buildinfo::find_magic(&buf[..filled], base) {
-                magic_at = Some(base + offset as u64);
-            }
+        if let Some(window) = &mut buildinfo {
+            append_window(window, &buf[carry..filled]);
+        } else if let Some(offset) = artifact_buildinfo::find_magic(&buf[..filled], base) {
+            let mut window = Vec::new();
+            append_window(&mut window, &buf[offset..filled]);
+            buildinfo = Some(window);
         }
         if read == 0 {
             break;
         }
         // 保留尾部 OVERLAP 字节，让跨块的魔数仍能被匹配到。
         carry = OVERLAP.min(filled);
-        base += (filled - carry) as u64;
+        base = size - carry as u64;
         buf.copy_within(filled - carry..filled, 0);
     }
     Ok(ScanResult {
         size,
         sha256: format!("{:x}", hasher.finalize()),
         format,
-        magic_at,
+        buildinfo,
+        skipped_note: None,
     })
 }
 
 /// 反复 read 直到填满或 EOF（单次 read 可能短读）。
-fn read_fully(file: &mut File, mut dst: &mut [u8]) -> std::io::Result<usize> {
+fn read_fully(file: &mut impl Read, mut dst: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0usize;
     while !dst.is_empty() {
         match file.read(dst) {
@@ -133,15 +175,10 @@ fn read_fully(file: &mut File, mut dst: &mut [u8]) -> std::io::Result<usize> {
     Ok(total)
 }
 
-/// 读取魔数处的解析窗口（不超过 [`SEGMENT_WINDOW`]）。
-fn read_window(path: &Path, offset: u64, size: u64) -> std::io::Result<Vec<u8>> {
-    let want = (size.saturating_sub(offset)).min(SEGMENT_WINDOW as u64) as usize;
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; want];
-    let read = read_fully(&mut file, &mut buf)?;
-    buf.truncate(read);
-    Ok(buf)
+/// 只保留来自本次哈希扫描的字节，不重新打开路径或重读已哈希的区域。
+fn append_window(window: &mut Vec<u8>, bytes: &[u8]) {
+    let want = (SEGMENT_WINDOW - window.len()).min(bytes.len());
+    window.extend_from_slice(&bytes[..want]);
 }
 
 /// 核心实现：检查产物并与候选树比对。
@@ -155,20 +192,33 @@ pub fn inspect_artifact(
     if candidates.len() > MAX_ARTIFACT_CANDIDATES {
         return Err(too_many_candidates(candidates.len()));
     }
-    let scanned = scan(artifact_path)
-        .map_err(|e| format!("cannot read artifact {}: {e}", artifact_path.display()))?;
+    let open_error = |e| format!("cannot read artifact {}: {e}", artifact_path.display());
+    // 拒绝设备与 FIFO 等非普通文件，避免无界数据流或阻塞打开。
+    if !std::fs::metadata(artifact_path)
+        .map_err(open_error)?
+        .is_file()
+    {
+        return Err("artifact must be a regular file".into());
+    }
+    let mut file = File::open(artifact_path).map_err(open_error)?;
+    let metadata = file.metadata().map_err(open_error)?;
+    if !metadata.is_file() {
+        return Err("artifact must be a regular file".into());
+    }
+    let scanned = scan(&mut file, metadata.len()).map_err(open_error)?;
     let mut notes: Vec<String> = Vec::new();
+    if let Some(note) = &scanned.skipped_note {
+        notes.push(note.clone());
+    }
     let mut info = GoBuildInfo::default();
-    match scanned.magic_at {
-        Some(offset) => match read_window(artifact_path, offset, scanned.size) {
-            Ok(window) => {
-                let parsed = artifact_buildinfo::parse_at_magic(&window);
-                info = parsed.info;
-                notes.extend(parsed.notes);
-            }
-            Err(e) => notes.push(format!("buildinfo segment unreadable: {e}")),
-        },
-        None => notes.push(
+    match (scanned.skipped_note.is_some(), scanned.buildinfo) {
+        (true, _) => {}
+        (false, Some(window)) => {
+            let parsed = artifact_buildinfo::parse_at_magic(&window);
+            info = parsed.info;
+            notes.extend(parsed.notes);
+        }
+        (false, None) => notes.push(
             "未找到 Go buildinfo 段（可能不是 Go 二进制、已被 strip 或经过壳处理）".to_owned(),
         ),
     }
@@ -186,6 +236,9 @@ pub fn inspect_artifact(
     }
     let (entries, matches) = compare_candidates(candidates, &info.vcs_revision);
     let matched_tree = matches.first().cloned().unwrap_or_default();
+    if !matches.is_empty() {
+        notes.push("matched via self-reported buildinfo, which is unsigned and can be forged; confirm with a reproducible rebuild + sha256".to_owned());
+    }
     if matches.len() > 1 {
         notes.push(format!(
             "多个候选 HEAD 命中（取第一个）：{}",
@@ -197,7 +250,7 @@ pub fn inspect_artifact(
             notes.push(format!("候选 HEAD 匹配但候选工作区 dirty：{}", entry.path));
         } else if entry.r#match == "head" && !entry.dirty_counts_known {
             notes.push(format!(
-                "候选 HEAD 匹配，但候选工作区状态未知（git status 失败），不能确认其干净：{}",
+                "候选 HEAD 匹配，但候选工作区状态未知，不能确认其干净（原因见 git_reason）：{}",
                 entry.path
             ));
         }
@@ -251,4 +304,39 @@ fn compare_candidates(
         });
     }
     (entries, matches)
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    struct MustNotRead;
+    impl Read for MustNotRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("oversized metadata must stop before reading");
+        }
+    }
+
+    #[test]
+    fn scan_rejects_oversized_metadata_without_reading() {
+        let result = scan(&mut MustNotRead, MAX_ARTIFACT_SCAN_BYTES + 1).unwrap();
+        assert!(result.skipped_note.unwrap().contains("sha256 skipped"));
+        assert!(result.sha256.is_empty());
+    }
+
+    #[test]
+    fn buildinfo_window_is_captured_from_the_hashed_stream() {
+        let mut bytes = vec![0; CHUNK - 16];
+        bytes.extend_from_slice(BUILDINFO_MAGIC);
+        bytes.extend_from_slice(&[8, 2]);
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(b"\x08go1.26.0\x00");
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let result = scan(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        assert_eq!(result.size, bytes.len() as u64);
+        assert_eq!(result.sha256, digest);
+        let parsed = artifact_buildinfo::parse_at_magic(&result.buildinfo.unwrap());
+        assert_eq!(parsed.info.go_version, "go1.26.0");
+    }
 }

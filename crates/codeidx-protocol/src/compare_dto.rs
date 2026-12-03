@@ -120,6 +120,8 @@ mod tests {
             "truncated",
             "max_items",
             "scope",
+            "snapshot_consistent",
+            "snapshot_note",
             "git_a",
             "git_b",
         ] {

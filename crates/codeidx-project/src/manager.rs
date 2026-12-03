@@ -233,8 +233,8 @@ impl ProjectManager {
         let consistency = {
             let now = ctx_a.read().unwrap();
             let fingerprint_moved = now.provenance.content_fingerprint != a.fingerprint;
-            let head_moved = now.provenance.git.head != a.git.head;
-            if fingerprint_moved || head_moved {
+            let git_moved = now.provenance.git != a.git;
+            if fingerprint_moved || git_moved {
                 compare::Consistency {
                     consistent: false,
                     note: "tree A changed (auto-sync) while snapshotting tree B; \

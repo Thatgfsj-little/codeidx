@@ -24,6 +24,19 @@ pub(crate) fn tsv_cell(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::tsv_cell;
+
+    #[test]
+    fn tsv_cell_escapes_all_record_and_cell_separators() {
+        let escaped = tsv_cell("a\\b\tc\rd\ne");
+        assert_eq!(escaped, "a\\\\b\\tc\\rd\\ne");
+        assert_eq!(escaped.lines().count(), 1);
+        assert_eq!(escaped.split('\t').count(), 1);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
     Compact,

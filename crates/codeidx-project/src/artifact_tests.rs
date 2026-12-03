@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::artifact::{detect_format, inspect_artifact};
+use crate::artifact::{detect_format, inspect_artifact, MAX_ARTIFACT_SCAN_BYTES};
 use crate::artifact_buildinfo::BUILDINFO_MAGIC;
 
 /// 验收夹具根目录（只读）。
@@ -61,6 +61,18 @@ fn synth_segment(modinfo: &str) -> Vec<u8> {
     out.push(len as u8);
     out.extend_from_slice(&raw);
     out
+}
+
+/// README 的“能证明/不能证明”必须保留已实现的边界。
+#[test]
+fn readme_preserves_provenance_boundaries() {
+    let readme = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md"));
+    let gib = MAX_ARTIFACT_SCAN_BYTES / (1024 * 1024 * 1024);
+    assert!(readme.contains(&format!("扫描硬上限为 {gib} GiB")));
+    assert!(readme.contains("buildinfo 是二进制自报信息，可以被篡改，它不是签名"));
+    assert!(readme.contains("`compare_trees` 比较的是索引快照，本身不重新读取磁盘"));
+    assert!(readme.contains("`fingerprint_scope` 恒为 `indexed_files`"));
+    assert!(readme.contains("`sha256=\"\"`"));
 }
 
 #[test]
@@ -173,6 +185,10 @@ fn real_go_binary_matches_baseline_tree() {
     assert_eq!(info.vcs_revision, BASELINE_HEAD);
     assert_eq!(info.vcs_modified, "false");
     assert_eq!(report.matched_tree, tree("baseline"));
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.contains("self-reported buildinfo") && note.contains("unsigned")));
     let verdicts: Vec<_> = report
         .candidates
         .iter()
@@ -221,7 +237,44 @@ fn real_novcs_binary_never_guesses_a_match() {
     assert_eq!(report.go_buildinfo.vcs_modified, "");
     assert_eq!(report.matched_tree, "");
     assert_eq!(report.candidates[0].r#match, "none");
+    assert!(!report
+        .notes
+        .iter()
+        .any(|note| note.contains("self-reported buildinfo")));
     assert!(report.notes.iter().any(|n| n.contains("未嵌入 vcs 信息")));
+}
+
+#[test]
+fn oversized_sparse_artifact_skips_hash_and_buildinfo() {
+    let path = std::env::temp_dir().join(format!("codeidx-large-{}", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(MAX_ARTIFACT_SCAN_BYTES + 1).unwrap();
+    let report = inspect_artifact(&path, &[]).unwrap();
+    std::fs::remove_file(&path).ok();
+    assert_eq!(report.size, MAX_ARTIFACT_SCAN_BYTES + 1);
+    assert_eq!(report.format, "unknown");
+    assert_eq!(report.sha256, "");
+    assert!(!report.go_buildinfo.found);
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.contains("artifact exceeds") && note.contains("sha256 skipped")));
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_is_read_without_executing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = std::env::temp_dir().join(format!("codeidx-noexec-{}", std::process::id()));
+    let source = format!("#!/bin/sh\nprintf executed > '{}'\n", marker.display());
+    let path = temp_file("noexec", source.as_bytes());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let report = inspect_artifact(&path, &[]).unwrap();
+    let executed = marker.exists();
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(&marker).ok();
+    assert!(!executed, "被检产物不能被执行");
+    assert!(!report.go_buildinfo.found);
 }
 
 #[test]

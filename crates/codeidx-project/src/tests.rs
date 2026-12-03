@@ -563,7 +563,6 @@ fn compare_trees_self_is_identical() {
     fs::remove_dir_all(&root).ok();
 }
 
-
 /// git 可用时初始化仓库并提交全部文件；不可用返回 false（调用方跳过）。
 fn git_init_commit(root: &Path) -> bool {
     let run = |args: &[&str]| {
@@ -589,7 +588,7 @@ fn git_init_commit(root: &Path) -> bool {
 }
 
 /// 回归（审查 Major）：等长改写并把 mtime 还原成原值，size 与 mtime 都
-/// 不变，纯快筛会漏判，指纹停在旧值。手动 sync 借 git 脏文件清单强制复核。
+/// 不变，纯快筛会漏判，指纹停在旧值。手动 sync 必须逐个复核。
 #[test]
 fn manual_sync_catches_same_size_same_mtime_edit_via_git() {
     let mgr = ProjectManager::new();
@@ -605,10 +604,14 @@ fn manual_sync_catches_same_size_same_mtime_edit_via_git() {
         .provenance
         .content_fingerprint;
     let original = fs::read(&file).expect("read");
-    let mtime = fs::metadata(&file).and_then(|m| m.modified()).expect("mtime");
+    let mtime = fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .expect("mtime");
     // 等长改写：翻转一个字节，长度不变。
     let mut edited = original.clone();
-    let pos = edited.iter().position(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+    let pos = edited
+        .iter()
+        .position(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
         .expect("editable byte");
     edited[pos] = if edited[pos] == b'x' { b'y' } else { b'x' };
     assert_eq!(edited.len(), original.len(), "必须等长");
@@ -621,8 +624,61 @@ fn manual_sync_catches_same_size_same_mtime_edit_via_git() {
         .expect("restore mtime");
     let report = mgr.sync(&root).expect("sync");
     assert_eq!(report.modified, 1, "git 已知脏的文件必须被复核");
-    let after = mgr.list().first().expect("listed").content_fingerprint.clone();
+    let after = mgr
+        .list()
+        .first()
+        .expect("listed")
+        .content_fingerprint
+        .clone();
     assert_ne!(after, before, "指纹必须反映新内容，不得停在旧值");
+}
+
+/// 无 Git 时同尺寸同 mtime 的改写也必须由手动同步发现。
+#[test]
+fn manual_sync_rehashes_without_git() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("full-rehash");
+    let file = root.join("src/lib.rs");
+    let before = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .unwrap()
+        .provenance
+        .content_fingerprint;
+    let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    let index = bytes.iter().position(|byte| *byte == b'a').unwrap();
+    bytes[index] = b'z';
+    fs::write(&file, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(mgr.sync(&root).unwrap().modified, 1);
+    assert_ne!(mgr.list()[0].content_fingerprint, before);
+    mgr.unmount(&root).unwrap();
+    fs::remove_dir_all(root).ok();
+}
+
+/// 未索引的资源变化不改变源码指纹，范围必须如实声明。
+#[test]
+fn fingerprint_scope_excludes_unindexed_resources() {
+    let mgr = ProjectManager::new();
+    let root = temp_project("scope-resource");
+    let before = mgr
+        .mount_with_auto_sync(&root, false, false)
+        .unwrap()
+        .provenance;
+    fs::write(root.join("resource.bin"), [0, 1, 2, 255]).unwrap();
+    mgr.sync(&root).unwrap();
+    assert_eq!(
+        mgr.list()[0].content_fingerprint,
+        before.content_fingerprint
+    );
+    assert_eq!(before.fingerprint_scope, "indexed_files");
+    mgr.unmount(&root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 /// git 读取 status 失败时：detected=true 但 dirty_counts_known=false，
@@ -672,7 +728,6 @@ fn untracked_counts_files_not_collapsed_dirs() {
     assert!(git.dirty_counts_known);
     assert_eq!(git.untracked, 2, "未跟踪目录必须展开到逐个文件");
 }
-
 
 /// git 的 stderr 文案随 locale 变化会让输出不确定（中文系统上 reason 是
 /// 中文），消费方无法稳定匹配。git 调用固定 LC_ALL=C，reason 恒为英文。

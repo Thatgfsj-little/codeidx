@@ -76,7 +76,7 @@ pub struct ArtifactReport {
     pub artifact_path: String,
     /// 文件字节数。
     pub size: u64,
-    /// 全文件 sha256（小写十六进制，流式计算）。
+    /// 全文件 sha256（小写十六进制，流式计算）。超过扫描上限时为空串，notes 说明跳过原因。
     pub sha256: String,
     /// 按魔数判定的容器格式："elf" / "macho" / "pe" / "unknown"。
     pub format: String,

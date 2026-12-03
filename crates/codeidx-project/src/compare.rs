@@ -214,7 +214,12 @@ mod tests {
     /// 空树对空树：identical=true 但 same_total=0（空集合不是证据）。
     #[test]
     fn empty_trees_are_identical_with_zero_evidence() {
-        let report = compare(&snap("/a", &[]), &snap("/b", &[]), MAX_ITEMS_DEFAULT, ok_consistency());
+        let report = compare(
+            &snap("/a", &[]),
+            &snap("/b", &[]),
+            MAX_ITEMS_DEFAULT,
+            ok_consistency(),
+        );
         assert!(report.identical);
         assert_eq!(report.same_total, 0);
     }

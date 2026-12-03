@@ -927,6 +927,7 @@ pub struct GitProvenance {
     /// 仅当 `dirty_counts_known` 为 true 时有效。
     pub untracked: u64,
     /// 是否为 git worktree add 挂出的联动工作树。
+    /// 仅 common_dir 非空时有效；布局读取失败时 false 表示未知，原因见 reason。
     pub linked_worktree: bool,
     /// 主仓库 git 公共目录绝对路径；未知为空串。
     pub common_dir: String,

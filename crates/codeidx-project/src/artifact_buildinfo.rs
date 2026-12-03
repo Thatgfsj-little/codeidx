@@ -62,14 +62,13 @@ pub fn find_magic(buf: &[u8], base: u64) -> Option<usize> {
     }
     // 第一个满足 (base + i) % 16 == 0 的 i。
     let first = (MAGIC_ALIGN as u64 - base % MAGIC_ALIGN as u64) % MAGIC_ALIGN as u64;
-    let mut i = first as usize;
-    while i + magic.len() <= buf.len() {
-        if &buf[i..i + magic.len()] == magic {
-            return Some(i);
-        }
-        i += MAGIC_ALIGN;
-    }
-    None
+    let first = first as usize;
+    let aligned = buf.get(first..)?;
+    aligned
+        .windows(magic.len())
+        .step_by(MAGIC_ALIGN)
+        .position(|window| window == magic)
+        .and_then(|i| i.checked_mul(MAGIC_ALIGN)?.checked_add(first))
 }
 
 /// 解码 uvarint（protobuf 变长整数）。
@@ -153,7 +152,19 @@ pub fn parse_at_magic(buf: &[u8]) -> BuildInfoParse {
         ..GoBuildInfo::default()
     };
     match lp_string(&rest[used..]) {
-        Ok((raw, _)) => apply_modinfo(&mut info, strip_sentinels(raw)),
+        Ok((raw, _)) => {
+            let raw = strip_sentinels(raw);
+            apply_modinfo(&mut info, raw);
+            let text = String::from_utf8_lossy(raw);
+            let revisions: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("build\tvcs.revision="))
+                .collect();
+            if revisions.len() > 1 || revisions.iter().any(|revision| !valid_revision(revision)) {
+                info.vcs_revision.clear();
+                notes.push("invalid or duplicate vcs.revision setting; revision ignored".into());
+            }
+        }
         Err(reason) => notes.push(format!("modinfo string: {reason}")),
     }
     BuildInfoParse { info, notes }
@@ -162,6 +173,10 @@ pub fn parse_at_magic(buf: &[u8]) -> BuildInfoParse {
 /// 非 UTF-8 字节不丢弃也不 panic：按 lossy 转换并裁掉首尾空白。
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+fn valid_revision(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// 按行解析 modinfo：path / mod / dep / build 四类行。
@@ -186,7 +201,14 @@ fn apply_modinfo(info: &mut GoBuildInfo, modinfo: &[u8]) {
                 };
                 match key {
                     "vcs" => info.vcs = value.trim().to_owned(),
-                    "vcs.revision" => info.vcs_revision = value.trim().to_owned(),
+                    "vcs.revision" => {
+                        let revision = value.trim();
+                        if valid_revision(revision) {
+                            info.vcs_revision = revision.to_owned();
+                        } else {
+                            info.vcs_revision.clear();
+                        }
+                    }
                     "vcs.time" => info.vcs_time = value.trim().to_owned(),
                     "vcs.modified" => info.vcs_modified = value.trim().to_owned(),
                     _ => {}
@@ -312,6 +334,27 @@ mod tests {
         assert_eq!(uvarint(&[0x80, 0x80]), None);
         assert_eq!(uvarint(&[0xff; 12]), None);
         assert_eq!(uvarint(&[]), None);
+    }
+
+    #[test]
+    fn invalid_or_extended_vcs_revision_is_ignored() {
+        for bad in [
+            format!("build\tvcs.revision={}\tinjected\n", "a".repeat(40)),
+            format!("build\tvcs.revision={}\n", "z".repeat(40)),
+            format!(
+                "build\tvcs.revision={}\nbuild\tvcs.revision={}\n",
+                "a".repeat(40),
+                "a".repeat(40)
+            ),
+        ] {
+            let parse = parse_at_magic(&synth("go1.26.10", &bad));
+            assert!(parse.info.found);
+            assert_eq!(parse.info.vcs_revision, "", "{bad}");
+            assert!(parse
+                .notes
+                .iter()
+                .any(|note| note.contains("revision ignored")));
+        }
     }
 
     #[test]

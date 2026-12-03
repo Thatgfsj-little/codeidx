@@ -32,15 +32,13 @@ fn push_failed(list: &mut Vec<String>, truncated: &mut bool, rel: String) {
 
 /// 对已挂载上下文执行一次增量同步（手动 sync_project）。
 ///
-/// 手动触发时视作用户要求确切结果：除 mtime+size 快筛外，还向 git 问一次
-/// 已跟踪的脏文件清单并强制复核，堵住"等长改写 + 还原 mtime"的盲区。
+/// 手动同步逐文件复核哈希：Git 清单不覆盖无仓库、未跟踪文件，且 Git 自己也有 stat 快筛。
 pub(crate) fn reconcile(
     ctx: &mut ProjectContext,
     present: Vec<SourceFile>,
     started: Instant,
 ) -> SyncReport {
-    let force = crate::provenance::dirty_tracked_paths(&ctx.root);
-    reconcile_changes(ctx, present, started, |_| false, &force)
+    reconcile_changes(ctx, present, started, |_| true, &Default::default())
 }
 
 /// 监听点名的路径也需要复核内容，覆盖同秒同大小的原子替换。

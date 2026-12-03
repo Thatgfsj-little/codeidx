@@ -27,13 +27,11 @@ pub const FINGERPRINT_SCOPE: &str = "indexed_files";
 /// 强制 `LC_ALL=C`、`LANG=C`：git 的 stderr 文案随系统 locale 变化（中文系统
 /// 上 reason 会是中文），会让输出不确定、消费方无法稳定匹配。固定为英文。
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
-        .args(args)
+    // git -C "" 不切换目录，不能把服务进程的仓库认成空路径对应的候选。
+    if root.as_os_str().is_empty() {
+        return Err("empty git work tree path".into());
+    }
+    let out = git_command(root, args)
         .output()
         .map_err(|e| format!("git not available: {e}"))?;
     if !out.status.success() {
@@ -46,6 +44,35 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+/// 集中构造只读 Git 命令，供命令契约测试核验参数和 locale。
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    // 服务进程可能带有其他仓库的 Git 环境变量，不能让它覆盖候选路径。
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        // 部分克隆的缺失对象不得触发隐式抓取；候选配置也不能启动 fsmonitor hook。
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .arg("--no-optional-locks")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg(root)
+        .args(args);
+    command
 }
 
 /// 读取一棵树的 git 身份。失败一律降级为 detected=false + reason，不 panic。
@@ -73,7 +100,7 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
             return info;
         }
     }
-    match git(root, &["rev-parse", "HEAD"]) {
+    match git(root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
         Ok(head) => info.head = head,
         Err(reason) => {
             // 新仓库尚无提交：工作树成立但 HEAD 不存在。
@@ -105,6 +132,25 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
             info.dirty_tracked = tracked;
             info.untracked = untracked;
             info.dirty_counts_known = true;
+            match hidden_git_files(root) {
+                Ok(0) => {}
+                Ok(count) => {
+                    info.dirty_counts_known = false;
+                    push_reason(
+                        &mut info.reason,
+                        &format!(
+                            "{count} files marked assume-unchanged/skip-worktree; git cannot see their changes"
+                        ),
+                    );
+                }
+                Err(reason) => {
+                    info.dirty_counts_known = false;
+                    push_reason(
+                        &mut info.reason,
+                        &format!("git index flags unavailable, dirty state unknown: {reason}"),
+                    );
+                }
+            }
         }
         Err(reason) => {
             // 计数保持 0 但 dirty_counts_known=false：0 表示"未知"而非"干净"。
@@ -115,51 +161,29 @@ pub fn git_provenance(root: &Path) -> GitProvenance {
         }
     }
     // linked worktree 判定：git-common-dir 与 git-dir 不同即为挂载出来的工作树。
-    if let (Ok(common), Ok(own)) = (
+    match (
         git(
             root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         ),
         git(root, &["rev-parse", "--path-format=absolute", "--git-dir"]),
     ) {
-        info.linked_worktree = common != own;
-        info.common_dir = common;
+        (Ok(common), Ok(own)) if !common.is_empty() && !own.is_empty() => {
+            info.linked_worktree = common != own;
+            info.common_dir = common;
+        }
+        (Err(reason), _) | (_, Err(reason)) => {
+            push_reason(
+                &mut info.reason,
+                &format!("git worktree layout unknown: {reason}"),
+            );
+        }
+        _ => push_reason(
+            &mut info.reason,
+            "git worktree layout unknown: empty git dir",
+        ),
     }
     info
-}
-
-/// git 认定内容已改动的已跟踪文件（相对工作树根的路径）。
-///
-/// 手动 `sync_project` 的 mtime+size 快筛有一个盲区：等长改写并把 mtime
-/// 还原成原值时两项都没变，哈希不会被复核，指纹因此停留在旧值。git 自身
-/// 按内容比对索引，能看出这类改动，于是用它的结论强制复核这些路径。
-///
-/// 只取已跟踪文件（跳过 `??` 未跟踪项，它们由 walker 的新增路径处理）；
-/// 重命名取新路径。git 不可用或非仓库时返回空集合，调用方退化为纯快筛。
-pub fn dirty_tracked_paths(root: &Path) -> std::collections::HashSet<String> {
-    let mut paths = std::collections::HashSet::new();
-    let Ok(status) = git(
-        root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
-    ) else {
-        return paths;
-    };
-    let mut fields = status.split('\0').filter(|f| !f.is_empty());
-    while let Some(entry) = fields.next() {
-        let Some(code) = entry.get(..2) else { continue };
-        // 记录格式 "XY <path>"：码位之后是一个空格，再是路径。
-        let path = entry.get(3..).unwrap_or("");
-        if code == "!!" {
-            continue;
-        }
-        if code.contains('R') || code.contains('C') {
-            fields.next(); // 跳过原路径字段，只复核新路径。
-        }
-        if !path.is_empty() {
-            paths.insert(path.to_owned());
-        }
-    }
-    paths
 }
 
 /// 自动同步需要额外监听的 git 目录。
@@ -167,6 +191,7 @@ pub fn dirty_tracked_paths(root: &Path) -> std::collections::HashSet<String> {
 /// 工作树根目录的递归监听覆盖不了两种情况：
 /// 1. linked worktree 的 `.git` 是指向别处 gitdir 的文件；
 /// 2. 主仓库的 refs 位于 common dir，提交只写 refs，不动工作树。
+///
 /// 返回 (gitdir, commondir, commondir/refs)，去重后由调用方监听；
 /// 读不到时返回空 Vec，调用方据此退化为仅监听工作树。
 pub fn git_watch_dirs(root: &Path) -> Vec<std::path::PathBuf> {
@@ -191,6 +216,20 @@ pub fn git_watch_dirs(root: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     dirs
+}
+
+/// 检测 Git status 会隐藏的文件：assume-unchanged 与 skip-worktree。
+fn hidden_git_files(root: &Path) -> Result<u64, String> {
+    let output = git(root, &["ls-files", "-v", "-z"])?;
+    Ok(output
+        .split('\0')
+        .filter(|entry| {
+            entry
+                .as_bytes()
+                .first()
+                .is_some_and(|tag| tag.is_ascii_lowercase() || *tag == b'S')
+        })
+        .count() as u64)
 }
 
 /// 多个原因用 "; " 拼接，避免后出现的原因覆盖先出现的（如 detached HEAD）。
@@ -381,6 +420,166 @@ mod tests {
         run_git(&dir, &["add", "."]);
         run_git(&dir, &["commit", "-q", "-m", "init"]);
         dir
+    }
+
+    #[test]
+    fn git_command_fixes_locale_and_disables_optional_locks() {
+        let command = git_command(Path::new("-candidate"), &["status", "--porcelain=v1", "-z"]);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                "-candidate",
+                "status",
+                "--porcelain=v1",
+                "-z"
+            ]
+        );
+        let env: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(env.get("GIT_DIR"), Some(&None));
+        assert_eq!(env.get("GIT_WORK_TREE"), Some(&None));
+        assert_eq!(env.get("GIT_INDEX_FILE"), Some(&None));
+        assert_eq!(env.get("LC_ALL"), Some(&Some("C".to_owned())));
+        assert_eq!(env.get("LANG"), Some(&Some("C".to_owned())));
+        assert_eq!(env.get("GIT_NO_LAZY_FETCH"), Some(&Some("1".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provenance_does_not_run_candidate_fsmonitor_hook() {
+        use std::os::unix::fs::PermissionsExt;
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo("no-fsmonitor");
+        let hook = dir.join(".git/monitor.sh");
+        let marker = dir.join(".git/monitor-executed");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'token\\0'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        run_git(&dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        let info = git_provenance(&dir);
+        let executed = marker.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(info.detected);
+        assert!(!executed, "候选 Git 配置不得启动 fsmonitor 可执行程序");
+    }
+
+    /// 空目录名不能继承 git -C 的当前工作目录语义。
+    #[test]
+    fn empty_git_path_is_not_the_process_directory() {
+        let git = git_provenance(Path::new(""));
+        assert!(!git.detected);
+        assert!(!git.reason.is_empty());
+        assert!(!git.dirty_counts_known);
+    }
+
+    /// git status 不应因刷新 stat cache 改写仓库 index。
+    #[test]
+    fn provenance_does_not_rewrite_git_index() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo("readonly-index");
+        let file = dir.join("a.rs");
+        let original = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, "fn a() {}\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(original + std::time::Duration::from_secs(3))
+            .unwrap();
+        let index = dir.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        let git = git_provenance(&dir);
+        let after = std::fs::read(&index).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(git.dirty_counts_known);
+        assert_eq!(before, after, "只读溯源不得更新 .git/index");
+    }
+
+    /// 指向不存在对象的分支不能被当成有效 HEAD。
+    #[test]
+    fn missing_head_commit_is_not_detected() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo("missing-head");
+        let branch = git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        std::fs::write(
+            dir.join(".git/refs/heads").join(branch),
+            format!("{}\n", "deadbeef".repeat(5)),
+        )
+        .unwrap();
+        let info = git_provenance(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!info.detected);
+        assert!(info.head.is_empty());
+        assert!(!info.reason.is_empty());
+    }
+
+    /// status 忽略 assume-unchanged 的改动时必须把脏态标为未知。
+    #[test]
+    fn assume_unchanged_makes_dirty_state_unknown() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo("assume-unchanged");
+        run_git(&dir, &["update-index", "--assume-unchanged", "a.rs"]);
+        std::fs::write(dir.join("a.rs"), "fn a() { let _ = 9; }\n").unwrap();
+        let info = git_provenance(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(info.detected);
+        assert!(!info.dirty_counts_known);
+        assert!(
+            info.reason
+                .contains("1 files marked assume-unchanged/skip-worktree"),
+            "{}",
+            info.reason
+        );
+    }
+
+    /// skip-worktree 同样使 Git status 无法作为干净状态证明。
+    #[test]
+    fn skip_worktree_makes_dirty_state_unknown() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo("skip-worktree");
+        run_git(&dir, &["update-index", "--skip-worktree", "a.rs"]);
+        std::fs::write(dir.join("a.rs"), "fn a() { let _ = 9; }\n").unwrap();
+        let info = git_provenance(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(info.detected);
+        assert!(!info.dirty_counts_known);
+        assert!(
+            info.reason
+                .contains("1 files marked assume-unchanged/skip-worktree"),
+            "{}",
+            info.reason
+        );
     }
 
     /// git 仓库 clean：detected=true、HEAD 为 40 位、dirty/untracked 均 0。
