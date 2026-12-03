@@ -10,7 +10,7 @@
 - 全局轻量常驻：启动零扫描、零模型、零 LSP，空闲 RSS < 15MB。
 - 显式挂载：仅 `mount_project(path)` 后才初始化该项目内存索引。
 - 纯内存态：一切索引存于 SQLite `:memory:`；目标项目目录不残留任何缓存文件。
-- 即时释放：`unmount_project(path)` 销毁内存库并 kill 关联 LSP 子进程；SIGINT/SIGTERM 优雅清理全部子进程后退出。
+- 卸载释放：`unmount_project(path)` 销毁内存库并 kill 关联 LSP 子进程；Linux glibc 上随后 `malloc_trim(0)` 把空闲堆页还给系统。索引数据立即释放，但 tree-sitter 语言库、SQLite 页缓存等首次挂载的一次性初始化内存常驻进程，不随卸载回落到空闲水平。SIGINT/SIGTERM 优雅清理全部子进程后退出。
 - 平台支持：Linux 一线支持（全功能实测）；macOS 理论支持；Windows 已知不支持项（SIGTERM / /proc / mallopt）见 docs/COMPAT.md 支持矩阵。
 
 ## 2. Cargo Workspace 结构与依赖方向

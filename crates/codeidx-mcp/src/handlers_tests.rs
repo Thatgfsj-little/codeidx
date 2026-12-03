@@ -507,6 +507,57 @@ fn read_symbol_rejects_duplicate_names_in_one_file() {
     );
 }
 
+/// 小模型常漏传 file_path：省略时全项目定位，唯一命中直接返回实现。
+#[test]
+fn read_symbol_without_file_path_resolves_unique_definition() {
+    let root = temp_project("symbol-no-file");
+    mount_project(&json!({"path": root})).expect("mount");
+    let value = json_of(read_symbol(&json!({
+        "format": "json", "path": root, "symbol_name": "unicorn_marker_fn"
+    })));
+    unmount_project(&json!({"path": root})).expect("unmount");
+    assert_eq!(value["file"], "src/lib.rs", "唯一定义应定位到其文件");
+    assert!(value["code"]
+        .as_str()
+        .unwrap()
+        .contains("pub fn unicorn_marker_fn"));
+}
+
+/// 跨文件同名：不得任选其一，必须报歧义并列出全部 file:line。
+#[test]
+fn read_symbol_without_file_path_lists_cross_file_candidates() {
+    let root = temp_project("symbol-no-file-ambiguous");
+    fs::write(root.join("src/one.rs"), "pub fn twin() {}\n").expect("one");
+    fs::write(root.join("src/two.rs"), "\npub fn twin() {}\n").expect("two");
+    mount_project(&json!({"path": root})).expect("mount");
+    let result = read_symbol(&json!({"path": root, "symbol_name": "twin"}));
+    // 补上 file_path 后应能唯一读取，证明报错信息里的候选可直接使用。
+    let chosen = json_of(read_symbol(&json!({
+        "format": "json", "path": root, "file_path": "src/two.rs", "symbol_name": "twin"
+    })));
+    unmount_project(&json!({"path": root})).expect("unmount");
+    let err = result.expect_err("cross-file duplicates must be ambiguous");
+    assert!(
+        err.message.starts_with("ambiguous symbol: \"twin\""),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("\nsrc/one.rs:1"), "{}", err.message);
+    assert!(err.message.contains("\nsrc/two.rs:2"), "{}", err.message);
+    assert_eq!(chosen["file"], "src/two.rs");
+}
+
+/// 省略 file_path 且符号不存在：与给出 file_path 时相同的 not found 语义。
+#[test]
+fn read_symbol_without_file_path_reports_not_found() {
+    let root = temp_project("symbol-no-file-missing");
+    mount_project(&json!({"path": root})).expect("mount");
+    let result = read_symbol(&json!({"path": root, "symbol_name": "no_such_symbol_xyz"}));
+    unmount_project(&json!({"path": root})).expect("unmount");
+    let err = result.expect_err("missing symbol");
+    assert_eq!(err.message, "symbol not found: no_such_symbol_xyz");
+}
+
 #[test]
 fn outline_and_read_symbol_json() {
     let root = temp_project("outline");

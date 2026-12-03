@@ -209,8 +209,10 @@ pub struct OutlineParams {
 pub struct ReadSymbolParams {
     /// 已挂载项目的根目录绝对路径。
     pub path: String,
-    /// 符号所在文件相对路径。
-    pub file_path: String,
+    /// 符号所在文件相对路径。省略时在全项目按符号名查找：恰好一个定义
+    /// 则直接返回；多个定义时报错并列出全部候选位置，需补上 file_path。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
     /// 符号名。
     pub symbol_name: String,
     /// 返回实现的最大行数（默认 200，上限 2000）。

@@ -369,6 +369,31 @@ impl Store {
         }
     }
 
+    /// 按符号名在全项目查找定义位置（read_symbol 未给 file_path 时使用）。
+    ///
+    /// 返回 (rel_path, start_line) 列表，按路径与行号排序，最多 `limit + 1`
+    /// 条：调用方据此区分"恰好一个"与"多个，需要指明 file_path"。
+    pub fn find_symbol_locations(
+        &self,
+        name: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, u32)>, ToolError> {
+        let conn = self.conn.lock().map_err(|_| poisoned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, start_line FROM chunks
+                 WHERE symbol = ?1
+                 ORDER BY rel_path, start_line
+                 LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let cap = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![name, cap], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
     /// 文件 outline：symbols 按 (start_line, id) 升序输出小写 kind。
     pub fn file_outline(&self, file: &str) -> Result<Vec<OutlineEntry>, ToolError> {
         let conn = self.conn.lock().map_err(|_| poisoned())?;

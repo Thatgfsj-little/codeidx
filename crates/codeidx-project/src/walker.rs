@@ -30,6 +30,9 @@ const BLACKLIST_DIRS: [&str; 9] = [
     ".agent-index",
 ];
 
+/// 项目级索引排除文件名（语法同 .gitignore，仅作用于 codeidx）。
+pub(crate) const CUSTOM_IGNORE_FILE: &str = ".codeidxignore";
+
 /// 大文件防线：超过该字节数的源文件不进入索引（ARCHITECTURE §5.4）。
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 
@@ -109,6 +112,11 @@ pub(crate) fn collect_with_counts(root: &Path) -> WalkOutcome {
         .git_exclude(true)
         .parents(true)
         .require_git(false);
+    // `.codeidxignore`：只影响 codeidx 索引范围，不碰 git。语法与
+    // .gitignore 相同，优先级高于 .gitignore（后注册者优先，可用 ! 反选
+    // 把 .gitignore 排除掉的文件重新纳入）。默认不排除任何东西：索引
+    // 照常全量建立，由用户按需收窄。
+    builder.add_custom_ignore_filename(CUSTOM_IGNORE_FILE);
     builder.filter_entry(|entry| {
         if entry.depth() == 0 {
             // 根节点即使名字命中黑名单也必须保留（例如挂载名为 build 的目录）。
@@ -279,6 +287,53 @@ mod tests {
         assert_eq!(outcome.files.len(), 1);
         assert_eq!(outcome.skipped_unsupported, 0);
         assert_eq!(outcome.skipped_oversize, 0);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// `.codeidxignore` 存在时按其规则收窄索引；缺省时全量索引。
+    #[test]
+    fn custom_ignore_narrows_index_only_when_present() {
+        let root = temp_dir("codeidxignore");
+        fs::create_dir_all(root.join("fixtures")).expect("mkdir");
+        fs::write(root.join("app.rs"), "pub fn mine() -> u32 { 1 }").expect("app");
+        fs::write(
+            root.join("fixtures/sample.rs"),
+            "pub fn fixture() -> u32 { 2 }",
+        )
+        .expect("fx");
+
+        // 默认（无 .codeidxignore）：两个文件都进索引，不替用户做决定。
+        let before = collect_with_counts(&root);
+        assert_eq!(before.files.len(), 2, "缺省必须全量索引");
+
+        // 写入规则后只排除 fixtures，且不计入任何跳过计数（属剪枝而非跳过）。
+        fs::write(root.join(CUSTOM_IGNORE_FILE), "fixtures/\n").expect("ignore file");
+        let after = collect_with_counts(&root);
+        assert_eq!(after.files.len(), 1, "fixtures 已被排除");
+        assert_eq!(after.files[0].rel_path, "app.rs");
+        assert_eq!(after.skipped_unsupported, 0);
+        assert_eq!(after.skipped_oversize, 0);
+
+        // ! 反选：优先级高于 .gitignore，可把 git 忽略的文件重新纳入索引。
+        fs::write(root.join(".gitignore"), "generated.rs\n").expect("gitignore");
+        fs::write(root.join("generated.rs"), "pub fn gen() -> u32 { 3 }").expect("generated");
+        let without_negation = collect_with_counts(&root);
+        assert!(
+            !without_negation
+                .files
+                .iter()
+                .any(|f| f.rel_path == "generated.rs"),
+            ".gitignore 生效"
+        );
+        fs::write(root.join(CUSTOM_IGNORE_FILE), "fixtures/\n!generated.rs\n").expect("negate");
+        let with_negation = collect_with_counts(&root);
+        assert!(
+            with_negation
+                .files
+                .iter()
+                .any(|f| f.rel_path == "generated.rs"),
+            ".codeidxignore 的 ! 应覆盖 .gitignore"
+        );
         fs::remove_dir_all(&root).ok();
     }
 

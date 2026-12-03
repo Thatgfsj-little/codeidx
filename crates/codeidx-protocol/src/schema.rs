@@ -76,8 +76,8 @@ pub const TOOL_SPECS: [ToolSpec; 14] = [
     },
     ToolSpec {
         name: tool_name::READ_SYMBOL,
-        description: "返回指定符号的完整实现代码。",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"file_path":{"type":"string","description":"符号所在文件相对路径"},"symbol_name":{"type":"string","description":"符号名"},"max_snippet_lines":{"type":"integer","minimum":1,"maximum":2000,"description":"实现正文最大行数","default":200},"max_bytes":{"type":"integer","minimum":1,"maximum":64000,"description":"实现正文最大 UTF-8 字节数","default":12000},"offset":{"type":"integer","minimum":0,"maximum":4294967295,"description":"符号正文内的 UTF-8 字节偏移，续页使用 next_offset","default":0}},"required":["path","file_path","symbol_name"]}"#,
+        description: "返回指定符号的完整实现代码。最简调用只需 path 与 symbol_name，例如 {\"path\":\"/abs/repo\",\"symbol_name\":\"parse_config\"}；同名符号有多处定义时会报错并列出全部 file:line，再补上 file_path 即可。",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"已挂载项目的根目录绝对路径"},"file_path":{"type":"string","description":"符号所在文件相对路径（可选；省略时全项目按名查找）"},"symbol_name":{"type":"string","description":"符号名"},"max_snippet_lines":{"type":"integer","minimum":1,"maximum":2000,"description":"实现正文最大行数","default":200},"max_bytes":{"type":"integer","minimum":1,"maximum":64000,"description":"实现正文最大 UTF-8 字节数","default":12000},"offset":{"type":"integer","minimum":0,"maximum":4294967295,"description":"符号正文内的 UTF-8 字节偏移，续页使用 next_offset","default":0}},"required":["path","symbol_name"]}"#,
     },
     ToolSpec {
         name: tool_name::LSP_DEFINITION,

@@ -154,9 +154,12 @@ impl ProjectManager {
     /// killed_lsps 由 handlers 层 LSP 桥填充（Phase 3，F3.4）。
     pub fn unmount(&self, path: &Path) -> Result<UnmountReport, ToolError> {
         let root = Self::canonical_root(path).map_err(|_| Self::not_mounted(path))?;
-        if self.projects.remove(&root).is_none() {
+        let Some(removed) = self.projects.remove(&root) else {
             return Err(Self::not_mounted(path));
-        }
+        };
+        // 先销毁上下文（停监听、释放内存库），再请分配器归还空闲页。
+        drop(removed);
+        release_free_heap();
         Ok(UnmountReport {
             unmounted: true,
             killed_lsps: 0,
@@ -280,6 +283,28 @@ impl ProjectManager {
 }
 
 /// 读取 /proc/self/status 的 VmRSS（KB）；不可用（非 Linux 等）返回 None。
+/// 卸载后把空闲堆页还给操作系统（仅 Linux glibc）。
+///
+/// 索引的内存在 unmount 时已全部释放，但 glibc 的 malloc 会把空闲块留在
+/// 进程堆里供后续复用，RSS 因此不会立刻回落。`malloc_trim(0)` 只归还
+/// 空闲页、不触碰仍在使用的内存，属于纯优化；其他平台的分配器行为不同，
+/// 这里不做处理，RSS 是否回落取决于各自的分配器。
+fn release_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim 是 glibc 的线程安全函数，仅整理分配器的空闲
+    // 列表；参数 0 表示不在堆顶保留额外空间。不读写任何 Rust 管理的内存。
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+// glibc `malloc_trim`（声明方式与 main.rs 的 `mallopt` 一致：只为单个
+// 函数引入 libc crate 不划算）。
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
 pub(crate) fn vm_rss_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in status.lines() {
@@ -312,5 +337,39 @@ mod tests {
             "watcher released the old index"
         );
         assert!(manager.list().is_empty());
+    }
+
+    /// 卸载后 RSS 必须明显下降：证明 `release_free_heap` 真的把空闲页
+    /// 还给了系统，而不是只销毁了 Rust 侧对象。
+    ///
+    /// 仅在 Linux glibc 上断言；其他平台分配器行为不同，只验证不 panic。
+    #[test]
+    fn unmount_returns_free_pages_to_the_os() {
+        let manager = ProjectManager::new();
+        // 用整个 workspace 作为输入，确保索引规模足以让 RSS 变化可测。
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let before = vm_rss_kb();
+        manager.mount(root, false).expect("mount");
+        let mounted = vm_rss_kb();
+        manager.unmount(root).expect("unmount");
+        let after = vm_rss_kb();
+        let (Some(before), Some(mounted), Some(after)) = (before, mounted, after) else {
+            eprintln!("skip: /proc/self/status unavailable");
+            return;
+        };
+        let growth = mounted.saturating_sub(before);
+        if growth < 8 * 1024 {
+            eprintln!("skip: 挂载增量仅 {growth} kB，不足以测量回落");
+            return;
+        }
+        let reclaimed = mounted.saturating_sub(after);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert!(
+            reclaimed * 4 >= growth,
+            "卸载应归还至少四分之一的挂载增量：增量 {growth} kB，回落 {reclaimed} kB"
+        );
     }
 }

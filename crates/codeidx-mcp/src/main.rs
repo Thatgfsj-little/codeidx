@@ -61,11 +61,19 @@ fn main() {
         .init();
 
     // IO 密集型服务：2 个 worker 足够，同时压低空闲 RSS（F1.13 门）。
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    // 构建失败（极罕见：线程/fd 耗尽）时给出明确 stderr 并以非零码退出，
+    // 而不是 panic 的 backtrace——对调用方更清晰。
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .expect("build tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("codeidx-mcp: failed to start async runtime: {err}");
+            std::process::exit(1);
+        }
+    };
     runtime.block_on(server::serve());
     // 显式限时关闭：tokio::io::stdin() 底层的常驻 spawn_blocking 读线程在
     // 客户端仍握着 stdin 时会永远阻塞在 read 上，而 Runtime 的 Drop 会无限

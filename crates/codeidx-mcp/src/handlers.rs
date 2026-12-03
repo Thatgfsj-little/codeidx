@@ -302,10 +302,11 @@ pub fn read_symbol(args: &Value) -> Result<ToolPayload, ToolError> {
     let format = OutputFormat::parse(args)?;
     let params: ReadSymbolParams = parse_args(args)?;
     MANAGER.with_project(Path::new(&params.path), |ctx| {
-        match ctx
-            .store
-            .read_symbol(&params.file_path, &params.symbol_name)?
-        {
+        let file_path = match params.file_path.as_deref().filter(|f| !f.is_empty()) {
+            Some(file) => file.to_owned(),
+            None => resolve_symbol_file(&ctx.store, &params.symbol_name)?,
+        };
+        match ctx.store.read_symbol(&file_path, &params.symbol_name)? {
             Some(mut code) => {
                 let lines = params.max_snippet_lines.unwrap_or(200).clamp(1, 2000) as usize;
                 let bytes = params.max_bytes.unwrap_or(12000).clamp(1, 64000) as usize;
@@ -354,6 +355,37 @@ pub fn read_symbol(args: &Value) -> Result<ToolPayload, ToolError> {
             ))),
         }
     })
+}
+
+/// 未给 file_path 时最多列出的候选位置数（防止常见名如 `new` 撑爆上下文）。
+const SYMBOL_CANDIDATE_LIMIT: usize = 20;
+
+/// read_symbol 未给 file_path：全项目按符号名定位。
+///
+/// 恰好一个定义 → 返回其文件；没有 → `symbol not found`；多个 → 报
+/// `ambiguous symbol` 并逐行列出 `file:line`，调用方补上 file_path 重试。
+fn resolve_symbol_file(store: &codeidx_store::Store, name: &str) -> Result<String, ToolError> {
+    let hits = store.find_symbol_locations(name, SYMBOL_CANDIDATE_LIMIT)?;
+    match hits.as_slice() {
+        [] => Err(ToolError::new(format!("symbol not found: {name}"))),
+        [(file, _)] => Ok(file.clone()),
+        _ => {
+            let more = hits.len() > SYMBOL_CANDIDATE_LIMIT;
+            let mut message = format!(
+                "ambiguous symbol: {name:?} is defined in multiple places; \
+                 pass file_path to choose one:"
+            );
+            for (file, line) in hits.iter().take(SYMBOL_CANDIDATE_LIMIT) {
+                message.push_str(&format!("\n{}:{line}", file.escape_debug()));
+            }
+            if more {
+                message.push_str(&format!(
+                    "\n... more than {SYMBOL_CANDIDATE_LIMIT} definitions; narrow with file_path"
+                ));
+            }
+            Err(ToolError::new(message))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ LSP --
