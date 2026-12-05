@@ -16,7 +16,9 @@
   <a href="#quick-start">快速开始</a> · <a href="#mcp">接入 MCP</a> · <a href="#terminal">终端界面</a> · <a href="#benchmark">实测数据</a> · <a href="#languages">语言支持</a>
 </p>
 
-> **仓库来源**：本仓库是 [Thatgfsj/codeidx](https://github.com/Thatgfsj/codeidx) 的延续，由同一作者维护。原账号受限期间，开发转到 `Thatgfsj-little` 账号继续，完整提交历史原样保留。
+> **仓库来源**：本仓库是 [Thatgfsj/codeidx](https://github.com/Thatgfsj/codeidx) 的延续，由同一作者维护。原账号受限期间，开发转到 `Thatgfsj-little` 账号继续，完整提交历史原样保留。问题与 PR 请提到本仓库。
+>
+> **在 DSH 里用**：[QiNuoTu/dsh-codeidx](https://github.com/QiNuoTu/dsh-codeidx) 是专为 DeepSeek Harness 打包的插件，内置本引擎（vendored 在其 `engine/`）、嵌入模型与索引观测面板。在 DSH 中使用 codeidx 请直接装那个插件，无需自己构建或配置 MCP。
 
 ## 在本地查代码
 
@@ -33,10 +35,19 @@ Codeidx 用 Rust 为项目建立索引。你可以找出跨文件的相关符号
 
 ## 快速开始
 
-npm 包目前提供 Linux x64（需要 glibc 2.39，即 Ubuntu 24.04 及以上）和 Windows x64。其他平台请从源码构建，见下文「从源码构建」。
+npm 包由启动器主包 `@thatgfsj/codeidx` 和 4 个平台子包组成，安装时 npm 只会下载与本机匹配的那一个：
+
+| 平台 | 子包 |
+|---|---|
+| Linux x64（glibc 2.35 及以上，即 Ubuntu 22.04+） | `@thatgfsj/codeidx-linux-x64` |
+| Windows x64 | `@thatgfsj/codeidx-win32-x64` |
+| macOS Apple Silicon | `@thatgfsj/codeidx-darwin-arm64` |
+| macOS Intel | `@thatgfsj/codeidx-darwin-x64` |
+
+其他平台请从源码构建，见下文「从源码构建」。
 
 ```sh
-npm install -g @thatgfsj/codeidx@0.1.0
+npm install -g @thatgfsj/codeidx
 ```
 
 安装后 `codeidx-mcp` 与 `codeidx-tui` 已在 `PATH` 上。npm 包使用 Node.js 启动器，需要 Node.js 20 或更高版本。其他平台或没有 Node.js 时从源码构建。
@@ -44,7 +55,7 @@ npm install -g @thatgfsj/codeidx@0.1.0
 源码构建需要 [Rust stable](https://rustup.rs/) 与本机 C 编译、链接工具链，可能下载 ONNX Runtime。Windows 使用 Rust MSVC 工具链、C++ Build Tools 和 Windows SDK 10.0.19041 或更新版本。
 
 ```sh
-git clone https://github.com/Thatgfsj/codeidx.git
+git clone https://github.com/Thatgfsj-little/codeidx.git
 cd codeidx
 cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 ```
@@ -314,7 +325,7 @@ cargo test --locked --workspace
 
 - [架构与协议](ARCHITECTURE.md)
 - [验收步骤](docs/ACCEPTANCE.md)
-- [问题反馈](https://github.com/Thatgfsj/codeidx/issues)
+- [问题反馈](https://github.com/Thatgfsj-little/codeidx/issues)
 
 ## 许可证
 
