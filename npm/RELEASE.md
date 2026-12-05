@@ -1,17 +1,29 @@
 # Publishing Codeidx on npm
 
-The first npm version is `0.1.0`. Build from the release commit on main. Do not repoint the existing Git tag.
+## 发布流程
 
-1. Run the **Build npm release artifacts** workflow from the chosen commit. Download all four platform artifacts and verify the five tarballs (four native packages and the launcher). This build does not publish and does not need an npm credential.
-2. Sign in to npm using your normal secure login method. Check `npm whoami` and verify write access to the `@thatgfsj` scope. When using a token, keep it outside the repository and out of shell arguments.
-3. Publish the platform packages first, then the launcher. Do not publish the launcher unless all four native packages passed verification and publication.
+v0.2.2 及以后的版本由 CI 自动发布。将 Cargo.toml 版本号提升后，在 GitHub 上打标签（`git tag vX.Y.Z && git push --tags`），CI 会在三平台构建、验证、自动发布到 npm。
 
-```sh
-npm publish thatgfsj-codeidx-linux-x64-0.1.0.tgz --access public
-npm publish thatgfsj-codeidx-win32-x64-0.1.0.tgz --access public
-npm publish thatgfsj-codeidx-darwin-arm64-0.1.0.tgz --access public
-npm publish thatgfsj-codeidx-darwin-x64-0.1.0.tgz --access public
-npm publish thatgfsj-codeidx-0.1.0.tgz --access public
-```
+发布步骤的权限要求：
 
-Check the public version with `npm view @thatgfsj/codeidx@0.1.0`. On each supported platform, install with optional dependencies enabled and verify both commands. The release workflow targets Ubuntu 22.04 (glibc 2.35 baseline), Windows x64 MSVC, macOS Apple Silicon (arm64), and macOS Intel (x64). The current published Linux package remains built against Ubuntu 24.04 (glibc 2.39) until the new artifact set passes the platform workflow. For other hosts, build from source. For MCP, configure the installed executable as `codeidx-mcp`, with no arguments.
+- Cargo.toml 版本号与标签一致
+- npm registry 有效的 `NPM_TOKEN` 配进 Secrets（发布端自动从 CI Secrets 读取）
+
+## 平台与基线
+
+| 平台 | 预编译方式 | 基线 |
+|---|---|---|
+| Linux x64 | 预编译（Ubuntu 24.04 / GCC 13 / glibc 2.39） | glibc 2.39，即 Ubuntu 24.04、Debian 13、Fedora 40+ |
+| Windows x64 | 预编译（MSVC 2022） | 仅依赖 Win32 API，不特殊要求 |
+| macOS Apple Silicon | 预编译（macOS latest runner） | macOS 11.0+ |
+| **Darwin x64（Intel Mac）** | **无预编译** | **从源码构建** |
+| 其他 | 无 | 从源码构建 |
+
+## 历史与变更
+
+v0.1.0 时，Linux 包曾声称 glibc 2.35 基线但实际 CI 在 ubuntu-22.04 上一直失败（ORT 预编译库引用更新的符号）。v0.2.2 起改为：
+- Linux 构建在 ubuntu-24.04，glibc 2.39 基线
+- Mac 四平台都改为 CI 自动编译发布，不再需要手动干预
+- 验证通过自动推送到 npm，无需手动命令
+
+Intel Mac 用户若需要预编译包，当前需自己从源码构建 ORT 并编译引擎。

@@ -1,5 +1,8 @@
 name: Build npm release artifacts
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -9,14 +12,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             platform: linux-x64
           - runner: windows-latest
             platform: win32-x64
           - runner: macos-14
             platform: darwin-arm64
-          - runner: macos-15-intel
-            platform: darwin-x64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -35,9 +36,9 @@ jobs:
         run: |
           for bin in target/release/codeidx-{mcp,tui}; do
             versions=$(readelf --version-info "$bin")
-            highest=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$versions" | sort -V | tail -1)
+            highest=$(grep -oE 'GLIBC_[0-9]+(.[0-9]+)+' <<<"$versions" | sort -V | tail -1)
             echo "$bin: $highest"
-            test "$(printf '%s\n' GLIBC_2.35 "$highest" | sort -V | tail -1)" = GLIBC_2.35
+            test "$(printf '%s\n' GLIBC_2.39 "$highest" | sort -V | tail -1)" = GLIBC_2.39
           done
       - name: Smoke test Unix binaries
         if: runner.os != 'Windows'
@@ -57,7 +58,9 @@ jobs:
       - run: node scripts/smoke_npm.mjs npm-stage
       - name: Keep only platform tarball in non-Linux artifacts
         if: runner.os != 'Linux'
-        run: rm npm-stage/thatgfsj-codeidx-0.1.0.tgz
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          rm "npm-stage/thatgfsj-codeidx-${PKG_VERSION}.tgz"
       - name: Verify staged tarball metadata
         if: runner.os == 'Linux'
         run: node scripts/verify_npm_artifacts.mjs npm-stage
@@ -68,3 +71,34 @@ jobs:
           name: npm-${{ matrix.platform }}
           path: npm-stage/*.tgz
           if-no-files-found: error
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+      - uses: actions/download-artifact@v4
+        with:
+          path: npm-stage
+          merge-multiple: true
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -e
+          cd npm-stage
+          # 发布平台子包（3 个）
+          for f in thatgfsj-codeidx-*-{linux-x64,win32-x64,darwin-arm64}.tgz; do
+            if [ -f "$f" ]; then
+              echo "Publishing $f"
+              npm publish "$f" --access public
+            fi
+          done
+          # 最后发布 launcher
+          npm publish thatgfsj-codeidx-*.tgz --access public

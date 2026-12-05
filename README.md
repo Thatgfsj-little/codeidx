@@ -35,16 +35,15 @@ Codeidx 用 Rust 为项目建立索引。你可以找出跨文件的相关符号
 
 ## 快速开始
 
-npm 包由启动器主包 `@thatgfsj/codeidx` 和 4 个平台子包组成，安装时 npm 只会下载与本机匹配的那一个：
+npm 包由启动器主包 `@thatgfsj/codeidx` 和 3 个平台子包组成，安装时 npm 只会下载与本机匹配的那一个：
 
-| 平台 | 子包 |
-|---|---|
-| Linux x64（glibc 2.35 及以上，即 Ubuntu 22.04+） | `@thatgfsj/codeidx-linux-x64` |
-| Windows x64 | `@thatgfsj/codeidx-win32-x64` |
-| macOS Apple Silicon | `@thatgfsj/codeidx-darwin-arm64` |
-| macOS Intel | `@thatgfsj/codeidx-darwin-x64` |
+| 平台 | 子包 | glibc 要求 |
+|---|---|---|
+| Linux x64 | `@thatgfsj/codeidx-linux-x64` | 2.39 及以上（Ubuntu 24.04+、Debian 13+） |
+| Windows x64 | `@thatgfsj/codeidx-win32-x64` | — |
+| macOS Apple Silicon | `@thatgfsj/codeidx-darwin-arm64` | — |
 
-其他平台请从源码构建，见下文「从源码构建」。
+**Intel Mac、ARM Linux、其他平台**请从源码构建（见下文「从源码构建」）。Darwin x64 不提供预编译包。
 
 ```sh
 npm install -g @thatgfsj/codeidx
