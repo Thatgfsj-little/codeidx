@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 #[cfg(feature = "vector")]
 use std::sync::Arc;
 
@@ -21,6 +22,65 @@ use codeidx_protocol::ToolError;
 use codeidx_store::Store;
 #[cfg(feature = "vector")]
 use codeidx_store::{Embedder, FastembedEmbedder};
+
+/// 挂载进度（后台挂载时供 mount_project / list 实时读取）。
+///
+/// 全部字段为原子量：构建线程写、查询线程读，互不加锁。计数单调不减，
+/// 阶段只前进，读者看到的是某一瞬间的近似快照，不保证跨字段一致。
+#[derive(Debug, Default)]
+pub struct MountProgress {
+    phase: AtomicU8,
+    files_total: AtomicU64,
+    files_parsed: AtomicU64,
+    files_indexed: AtomicU64,
+}
+
+/// 挂载阶段（按执行顺序；数值即序号）。
+///
+/// `vector-init` 排在最前：启用向量时首次挂载要懒加载 embedding 模型，
+/// 这一步可能占掉十几秒且没有文件级进度，必须让调用方看见原因。
+const PHASES: [&str; 6] = [
+    "vector-init",
+    "scanning",
+    "parsing",
+    "indexing",
+    "provenance",
+    "finishing",
+];
+
+impl MountProgress {
+    pub(crate) fn set_phase(&self, phase: usize) {
+        self.phase
+            .store(phase.min(PHASES.len() - 1) as u8, Ordering::Relaxed);
+    }
+
+    /// 当前阶段名。
+    pub fn phase(&self) -> &'static str {
+        PHASES[usize::from(self.phase.load(Ordering::Relaxed)).min(PHASES.len() - 1)]
+    }
+
+    /// walker 收集到的待索引源文件数（scanning 结束前为 0）。
+    pub fn files_total(&self) -> u64 {
+        self.files_total.load(Ordering::Relaxed)
+    }
+
+    /// 已完成读取与解析的文件数。
+    pub fn files_parsed(&self) -> u64 {
+        self.files_parsed.load(Ordering::Relaxed)
+    }
+
+    /// 已写入索引库的文件数。
+    pub fn files_indexed(&self) -> u64 {
+        self.files_indexed.load(Ordering::Relaxed)
+    }
+}
+
+pub(crate) const PHASE_VECTOR_INIT: usize = 0;
+pub(crate) const PHASE_SCANNING: usize = 1;
+pub(crate) const PHASE_PARSING: usize = 2;
+pub(crate) const PHASE_INDEXING: usize = 3;
+pub(crate) const PHASE_PROVENANCE: usize = 4;
+pub(crate) const PHASE_FINISHING: usize = 5;
 
 /// build_context 的构建产物。
 pub(crate) struct BuiltContext {
@@ -102,7 +162,12 @@ fn resolve_vector_with(
 /// 流程：向量裁决（编译特性 + 开关 + 环境变量 + 模型单例）→ VmRSS 采样 → walker
 /// 收集（含三类跳过计数）→ rayon 并行加载（binary 计数在此收敛）→
 /// Store 建库并逐文件 replace_file（单文件失败跳过）→ 汇总。
-pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltContext, ToolError> {
+pub(crate) fn build_context(
+    root: &Path,
+    enable_vector: bool,
+    progress: &MountProgress,
+) -> Result<BuiltContext, ToolError> {
+    progress.set_phase(PHASE_VECTOR_INIT);
     #[cfg(feature = "vector")]
     let (vector_requested, embedder, mut degraded_reason) = resolve_vector(enable_vector);
     #[cfg(not(feature = "vector"))]
@@ -115,12 +180,24 @@ pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltCon
         },
     );
     let rss_before = vm_rss_kb();
+    progress.set_phase(PHASE_SCANNING);
     let outcome = walker::collect_with_counts(root);
     let sources = outcome.files;
+    progress
+        .files_total
+        .store(sources.len() as u64, Ordering::Relaxed);
+    progress.set_phase(PHASE_PARSING);
     // 并行阶段：纯 CPU / IO 工作（读文件 + blake3 + tree-sitter）；
     // 跳过原因保留到计数收敛（binary / oversize）。
-    let loaded: Vec<Result<walker::LoadedFile, walker::LoadSkip>> =
-        sources.par_iter().map(walker::load_file).collect();
+    let loaded: Vec<Result<walker::LoadedFile, walker::LoadSkip>> = sources
+        .par_iter()
+        .map(|source| {
+            let loaded = walker::load_file(source);
+            progress.files_parsed.fetch_add(1, Ordering::Relaxed);
+            loaded
+        })
+        .collect();
+    progress.set_phase(PHASE_INDEXING);
 
     let store = Store::new(vector_requested)?;
     #[cfg(feature = "vector")]
@@ -139,6 +216,7 @@ pub(crate) fn build_context(root: &Path, enable_vector: bool) -> Result<BuiltCon
     let mut skipped_oversize = outcome.skipped_oversize;
     let mut skipped_other = 0usize;
     for lf in loaded {
+        progress.files_indexed.fetch_add(1, Ordering::Relaxed);
         let lf = match lf {
             Ok(lf) => lf,
             Err(walker::LoadSkip::Binary) => {

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::output::tsv_cell;
 use codeidx_lsp::Location;
 use codeidx_protocol::tools::{
-    MountReport, ProjectsReport, SyncReport, TreeProvenance, UnmountReport,
+    MountReport, MountStatus, ProjectsReport, SyncReport, TreeProvenance, UnmountReport,
 };
 
 /// 指纹在 compact 正文只显示前 16 位（正文不膨胀；完整值走 format:"json"）。
@@ -46,10 +46,32 @@ fn provenance_line(prov: &TreeProvenance) -> String {
 
 pub(crate) fn mount(report: &MountReport) -> String {
     let path = serde_json::to_string(&report.path).expect("path serializes");
+    // 进行中：只给状态与进度，不输出会被误读为"最终结果"的零值字段。
+    if report.status == MountStatus::Mounting {
+        let p = &report.progress;
+        let eta = if p.estimated_remaining_ms > 0 {
+            format!(" eta_ms={}", p.estimated_remaining_ms)
+        } else {
+            String::new()
+        };
+        return format!(
+            "# mount_project status=mounting mounted=0 path={path} phase={} \
+             files_total={} files_parsed={} files_indexed={} elapsed_ms={}{eta} \
+             retry_after_ms={}\n\
+             # 索引仍在后台构建，这不是失败。请在 retry_after_ms 之后用同一 path 再次调用 \
+             mount_project 继续等待（不会重复构建）；查询工具要等 status=mounted 才可用。\n",
+            p.phase,
+            p.files_total,
+            p.files_parsed,
+            p.files_indexed,
+            report.elapsed_ms,
+            p.retry_after_ms,
+        );
+    }
     let reason = serde_json::to_string(&report.vector_degraded_reason).expect("reason serializes");
     let provenance = provenance_line(&report.provenance);
     format!(
-        "# mount_project mounted={} path={path} files={} symbols={} elapsed_ms={} mem_est_mb={} \
+        "# mount_project status=mounted mounted={} path={path} files={} symbols={} elapsed_ms={} mem_est_mb={} \
          vector={} skipped_binary={} skipped_oversize={} skipped_unsupported={} \
          vector_degraded={} vector_degraded_reason={reason}\n{provenance}",
         u8::from(report.mounted),
@@ -75,8 +97,9 @@ pub(crate) fn unmount(report: &UnmountReport) -> String {
 
 pub(crate) fn projects(report: &ProjectsReport) -> String {
     let mut out = format!(
-        "# list_mounted_projects projects={}\n",
-        report.projects.len()
+        "# list_mounted_projects projects={} mounting={}\n",
+        report.projects.len(),
+        report.mounting.len()
     );
     for project in &report.projects {
         let lsps = serde_json::to_string(&project.lsps).expect("LSP names serialize");
@@ -108,6 +131,21 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
             u8::from(project.dirty_counts_known),
             tsv_cell(&project.git_reason),
             tsv_cell(&project.fingerprint_scope),
+        )
+        .expect("writing to String is infallible");
+    }
+    // 进行中的挂载单独成段：这些项目尚不可查询，只报进度，首列为 ~ 以示区分。
+    for m in &report.mounting {
+        writeln!(
+            out,
+            "~\t{}\tmounting\tphase={}\tindexed={}/{}\tparsed={}\telapsed_ms={}\teta_ms={}",
+            tsv_cell(&m.path),
+            m.phase,
+            m.files_indexed,
+            m.files_total,
+            m.files_parsed,
+            m.elapsed_ms,
+            m.estimated_remaining_ms,
         )
         .expect("writing to String is infallible");
     }
@@ -154,7 +192,7 @@ pub(crate) fn locations(tool_name: &str, locations: &[Location]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codeidx_protocol::tools::GitProvenance;
+    use codeidx_protocol::tools::{GitProvenance, MountProgressInfo, MountStatus};
 
     #[test]
     fn compact_sync_keeps_truncation_and_escapes_paths() {
@@ -179,6 +217,8 @@ mod tests {
     #[test]
     fn compact_mount_reports_skips_and_degradation() {
         let report = MountReport {
+            status: MountStatus::Mounted,
+            progress: MountProgressInfo::default(),
             mounted: true,
             path: "/test repo".into(),
             files: 3,
@@ -212,7 +252,7 @@ mod tests {
         assert_eq!(
             mount(&report),
             format!(
-                "# mount_project mounted=1 path=\"/test repo\" files=3 symbols=4 elapsed_ms=5 \
+                "# mount_project status=mounted mounted=1 path=\"/test repo\" files=3 symbols=4 elapsed_ms=5 \
                  mem_est_mb=0.25 vector=0 skipped_binary=6 skipped_oversize=7 skipped_unsupported=8 \
                  vector_degraded=1 vector_degraded_reason=\"model init failed:\\nno model\"\n\
                  # provenance git=1 head={head} branch=main dirty_tracked=2 untracked=1 \
@@ -254,6 +294,7 @@ mod tests {
     #[test]
     fn compact_projects_appends_provenance_columns() {
         let report = ProjectsReport {
+            mounting: Vec::new(),
             projects: vec![codeidx_protocol::tools::ProjectInfo {
                 path: "/r".into(),
                 files: 1,

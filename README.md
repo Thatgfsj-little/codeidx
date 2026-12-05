@@ -16,6 +16,8 @@
   <a href="#quick-start">快速开始</a> · <a href="#mcp">接入 MCP</a> · <a href="#terminal">终端界面</a> · <a href="#benchmark">实测数据</a> · <a href="#languages">语言支持</a>
 </p>
 
+> **仓库来源**：本仓库是 [Thatgfsj/codeidx](https://github.com/Thatgfsj/codeidx) 的延续，由同一作者维护。原账号受限期间，开发转到 `Thatgfsj-little` 账号继续，完整提交历史原样保留。
+
 ## 在本地查代码
 
 Codeidx 用 Rust 为项目建立索引。你可以找出跨文件的相关符号、读取实现片段，或借助本机语言服务器查询定义和引用。MCP 服务和终端界面使用同一套引擎，各自维护索引。
@@ -94,6 +96,21 @@ scripts/
 ```
 
 没有这个文件时不排除任何额外内容：索引照常全量建立，**是否收窄由你决定**。
+
+### 大仓库挂载：进行中不是失败
+
+挂载大仓库可能要几分钟，而 MCP 客户端通常对单次工具调用设有超时。为避免模型"一直等、等到报错、回头一看任务其实做完了"，`mount_project` 在后台构建索引，单次调用最多等待 `wait_ms`（默认 30 秒，上限 600 秒）：
+
+- 预算内完成：返回与以往完全相同的完整报告，`status="mounted"`。
+- 超出预算：立即返回 `status="mounting"`、`mounted=false` 与实时进度（阶段、已扫描/已解析/已入库文件数、预计剩余时间、建议重试间隔 `retry_after_ms`），索引在后台继续构建。
+
+```text
+# mount_project status=mounting mounted=0 path="/big/repo" phase=indexing files_total=42575 files_parsed=42575 files_indexed=18210 elapsed_ms=30001 eta_ms=40115 retry_after_ms=3000
+```
+
+收到 `mounting` 后，用同一 `path` 再调一次 `mount_project` 即可继续等待；同一路径只会有一个构建任务，重试**不会**重复建索引。挂载完成前，查询工具会报 `project is still mounting` 并附上进度，不会误报"未挂载"。`list_mounted_projects` 的 `mounting` 字段列出所有进行中的挂载；`unmount_project` 可以取消进行中的挂载。
+
+阶段依次为 `vector-init`（启用向量时首次加载嵌入模型，可能占十几秒）、`scanning`、`parsing`、`indexing`、`provenance`、`finishing`。
 
 ### 符号定位
 

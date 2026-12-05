@@ -83,19 +83,22 @@ fn mount_returns_real_stats_json() {
 
 #[test]
 fn mount_echoes_enable_vector() {
+    // 在网络不可用的测试环境中不下载模型，改用 CODEIDX_DISABLE_VECTOR 启用降级路径。
+    std::env::set_var("CODEIDX_DISABLE_VECTOR", "1");
     let root = temp_project("vector-flag");
-    let value = json_of(mount_project(
-        &json!({"format": "json", "path": root, "enable_vector": true}),
-    ));
-    assert_eq!(value["vector"], cfg!(feature = "vector"));
-    #[cfg(not(feature = "vector"))]
-    {
-        assert_eq!(value["vector_degraded"], true);
-        assert_eq!(
-            value["vector_degraded_reason"],
-            codeidx_store::VECTOR_NOT_COMPILED
-        );
-    }
+    let value = json_of(mount_project(&json!({
+        "format": "json", "path": root, "enable_vector": true, "wait_ms": 30000
+    })));
+    assert_eq!(value["status"], "mounted");
+    assert_eq!(value["vector"], false, "本用例强制关闭向量");
+    assert_eq!(value["vector_degraded"], true);
+    // 默认构建被环境变量关闭，精简构建根本没编译进向量：两种原因都合法，
+    // 但都必须明确说明是哪一种，不能是空串。
+    let reason = value["vector_degraded_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("CODEIDX_DISABLE_VECTOR") || reason == codeidx_store::VECTOR_NOT_COMPILED,
+        "reason={reason:?}"
+    );
     unmount_project(&json!({"path": root})).expect("unmount");
 }
 
@@ -746,7 +749,7 @@ fn mount_compact_has_provenance_second_line() {
     let root = temp_project("prov-line");
     let text = text_of(mount_project(&json!({"path": root})));
     let lines: Vec<_> = text.lines().collect();
-    assert!(lines[0].starts_with("# mount_project mounted=1"));
+    assert!(lines[0].starts_with("# mount_project status=mounted mounted=1"));
     assert!(
         lines[1].starts_with("# provenance git=0 head= "),
         "second line = {}",

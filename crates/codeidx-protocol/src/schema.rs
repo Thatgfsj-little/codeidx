@@ -41,8 +41,8 @@ impl ToolSpec {
 pub const TOOL_SPECS: [ToolSpec; 14] = [
     ToolSpec {
         name: tool_name::MOUNT_PROJECT,
-        description: "挂载项目并在内存中构建索引，默认监听文件变更自动同步；其余工具仅对已挂载项目可用。",
-        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"项目根目录的绝对路径"},"enable_vector":{"type":"boolean","description":"是否启用向量检索（懒加载 embedding 模型）","default":false},"auto_sync":{"type":"boolean","description":"是否监听文件变更并自动同步索引","default":true}},"required":["path"]}"#,
+        description: "挂载项目并在内存中构建索引，默认监听文件变更自动同步；其余工具仅对已挂载项目可用。大仓库超过默认 30 秒等待预算会返回 status=mounting 与当前进度，索引在后台继续构建——这不是失败，按回执里的 retry_after_ms 用同一 path 再次调用即可继续等待，不会重复构建。",
+        schema_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"项目根目录的绝对路径"},"enable_vector":{"type":"boolean","description":"是否启用向量检索（懒加载 embedding 模型）","default":false},"auto_sync":{"type":"boolean","description":"是否监听文件变更并自动同步索引","default":true},"wait_ms":{"type":"integer","minimum":0,"maximum":600000,"description":"本次调用最多等待的毫秒数（默认 30000）；超时返回 status 为 mounting 与进度，索引在后台继续构建","default":30000}},"required":["path"]}"#,
     },
     ToolSpec {
         name: tool_name::UNMOUNT_PROJECT,

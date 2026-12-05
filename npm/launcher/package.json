@@ -1,6 +1,6 @@
 {
   "name": "@thatgfsj/codeidx",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Native code indexing MCP server and terminal interface",
   "license": "GPL-3.0-or-later",
   "repository": {
@@ -16,10 +16,10 @@
     "codeidx-tui": "bin/codeidx-tui.cjs"
   },
   "optionalDependencies": {
-    "@thatgfsj/codeidx-linux-x64": "0.2.1",
-    "@thatgfsj/codeidx-win32-x64": "0.2.1",
-    "@thatgfsj/codeidx-darwin-arm64": "0.2.1",
-    "@thatgfsj/codeidx-darwin-x64": "0.2.1"
+    "@thatgfsj/codeidx-linux-x64": "0.2.2",
+    "@thatgfsj/codeidx-win32-x64": "0.2.2",
+    "@thatgfsj/codeidx-darwin-arm64": "0.2.2",
+    "@thatgfsj/codeidx-darwin-x64": "0.2.2"
   },
   "files": [
     "bin"

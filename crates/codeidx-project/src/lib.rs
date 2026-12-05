@@ -20,6 +20,7 @@ mod callflow_types;
 mod compare;
 mod manager;
 mod mount;
+mod mount_jobs;
 pub mod provenance;
 mod sync;
 mod walker;
@@ -28,4 +29,6 @@ mod watcher;
 #[cfg(test)]
 mod tests;
 
-pub use manager::{FileRecord, ProjectContext, ProjectManager};
+pub use manager::{FileRecord, MountOutcome, ProjectContext, ProjectManager};
+pub use mount::MountProgress;
+pub use mount_jobs::MountingInfo;

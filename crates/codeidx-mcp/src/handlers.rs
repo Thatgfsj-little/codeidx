@@ -6,16 +6,18 @@
 //! - lsp_*：调用共享 LSP 桥。
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use codeidx_ast::{detect_lang, pagerank, Lang};
+use codeidx_project::MountOutcome;
 use codeidx_protocol::tools::{
     CompareTreesParams, HoverReport, Location, LocationsReport, LspPositionParams, MountParams,
-    OutlineParams, PathParams, ProjectsReport, ReadSymbolParams, RepoMapParams, SearchHit,
-    SearchMode, SearchParams, SearchResult,
+    MountProgressInfo, MountReport, MountStatus, MountingProjectInfo, OutlineParams, PathParams,
+    ProjectsReport, ReadSymbolParams, RepoMapParams, SearchHit, SearchMode, SearchParams,
+    SearchResult,
 };
 use codeidx_protocol::{ToolError, ToolPayload};
 
@@ -33,12 +35,68 @@ pub fn mount_project(args: &Value) -> Result<ToolPayload, ToolError> {
     let format = OutputFormat::parse(args)?;
     let params: MountParams = parse_args(args)?;
     let enable_vector = params.enable_vector.unwrap_or(false);
-    let report = MANAGER.mount_with_auto_sync(
+    let budget = Duration::from_millis(
+        params
+            .wait_ms
+            .unwrap_or(DEFAULT_MOUNT_WAIT_MS)
+            .min(MAX_MOUNT_WAIT_MS),
+    );
+    let outcome = MANAGER.mount_async(
         Path::new(&params.path),
         enable_vector,
         params.auto_sync.unwrap_or(true),
+        budget,
     )?;
+    let report = match outcome {
+        MountOutcome::Mounted(report) => *report,
+        MountOutcome::Mounting(info) => mounting_report(info),
+    };
     Ok(format.render(&report, || output_status::mount(&report)))
+}
+
+/// mount_project 默认等待预算。
+///
+/// 取 30 秒：纯关键词挂载中小仓库通常在 1 秒内完成；启用向量时首次要
+/// 懒加载 embedding 模型，实测空仓库也要约 18 秒，预算必须覆盖它，
+/// 否则常见用法会被误判成"进行中"。
+const DEFAULT_MOUNT_WAIT_MS: u64 = 30_000;
+/// 等待预算上限：再长也不该独占一次工具调用。
+const MAX_MOUNT_WAIT_MS: u64 = 600_000;
+/// 建议的重试间隔（进行中报告里回传给客户端）。
+const MOUNT_RETRY_AFTER_MS: u64 = 3_000;
+
+/// 把进行中快照转成 MountReport（字段集与完成态完全一致）。
+///
+/// mounted=false 且 status="mounting"：调用方据此判断"仍在构建"，
+/// 而不是把它误读成失败。files/symbols 为当前进度，不是最终值。
+fn mounting_report(info: codeidx_project::MountingInfo) -> MountReport {
+    MountReport {
+        status: MountStatus::Mounting,
+        mounted: false,
+        path: info.path,
+        files: info.files_indexed,
+        symbols: 0,
+        elapsed_ms: info.elapsed_ms,
+        mem_est_mb: 0.0,
+        vector: false,
+        skipped_binary: 0,
+        skipped_oversize: 0,
+        skipped_unsupported: 0,
+        vector_degraded: false,
+        vector_degraded_reason: String::new(),
+        provenance: codeidx_project::provenance::with_git(
+            codeidx_project::provenance::git_unavailable("mount still in progress"),
+            &std::collections::HashMap::new(),
+        ),
+        progress: MountProgressInfo {
+            phase: info.phase.to_owned(),
+            files_total: info.files_total,
+            files_parsed: info.files_parsed,
+            files_indexed: info.files_indexed,
+            estimated_remaining_ms: info.estimated_remaining_ms.unwrap_or(0),
+            retry_after_ms: MOUNT_RETRY_AFTER_MS,
+        },
+    }
 }
 
 /// unmount_project：摘除上下文（store 随之 drop，内存即释放），
@@ -59,7 +117,20 @@ pub fn list_mounted_projects(args: &Value) -> Result<ToolPayload, ToolError> {
     for info in &mut projects {
         info.lsps = crate::LSP.active_lsps(Path::new(&info.path));
     }
-    let report = ProjectsReport { projects };
+    let mounting = MANAGER
+        .mounting()
+        .into_iter()
+        .map(|info| MountingProjectInfo {
+            path: info.path,
+            phase: info.phase.to_owned(),
+            files_total: info.files_total,
+            files_parsed: info.files_parsed,
+            files_indexed: info.files_indexed,
+            elapsed_ms: info.elapsed_ms,
+            estimated_remaining_ms: info.estimated_remaining_ms.unwrap_or(0),
+        })
+        .collect();
+    let report = ProjectsReport { projects, mounting };
     Ok(format.render(&report, || output_status::projects(&report)))
 }
 

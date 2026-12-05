@@ -4,7 +4,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use codeidx_protocol::tools::{
-    MountReport, OutlineEntry, ProjectInfo, SearchHit, SearchMode, SymbolCode,
+    MountProgressInfo, MountReport, MountStatus, OutlineEntry, ProjectInfo, SearchHit, SearchMode,
+    SymbolCode,
 };
 
 use crate::app::{self, App, Cmd, Dialog, Ev, Focus, LspKind, Tab};
@@ -435,6 +436,8 @@ fn unmount_flow_dialog_to_cmd() {
 fn apply_mount_done_activates_and_prefetches() {
     let mut app = App::default();
     let cmds = app.apply_ev(Ev::Mount(Ok(MountReport {
+        status: MountStatus::Mounted,
+        progress: MountProgressInfo::default(),
         mounted: true,
         path: "/tmp/proj".into(),
         files: 6,
