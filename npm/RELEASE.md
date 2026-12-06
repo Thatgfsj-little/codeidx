@@ -2,28 +2,28 @@
 
 ## 发布流程
 
-v0.2.2 及以后的版本由 CI 自动发布。将 Cargo.toml 版本号提升后，在 GitHub 上打标签（`git tag vX.Y.Z && git push --tags`），CI 会在三平台构建、验证、自动发布到 npm。
+从 v0.2.2 起由 CI 自动发布：
 
-发布步骤的权限要求：
+1. 把 `Cargo.toml` 的 workspace 版本、`npm/launcher/package.json` 的 `version` 与其 `optionalDependencies` 里各平台子包的版本改成同一个新版本，合并到 `main`。
+2. 在 `main` 上打标签并推送：`git tag vX.Y.Z && git push little vX.Y.Z`。
+3. `Build npm release artifacts` 工作流在三个平台上构建、冒烟、打包；三平台全部通过后，`publish` job 才会运行。它先校验标签与 launcher 版本一致、五个 tarball 都在，然后**先发平台子包、最后发 launcher**。已发布过的版本会跳过，所以失败后可以直接重跑。
 
-- Cargo.toml 版本号与标签一致
-- npm registry 有效的 `NPM_TOKEN` 配进 Secrets（发布端自动从 CI Secrets 读取）
+手动触发（workflow_dispatch）只构建、不发布，可用来在打标签前预演。
+
+仓库 Secrets 需要 `NPM_TOKEN`（npm Automation token，可绕过 2FA）。不要把 token 写进仓库或命令行参数。
 
 ## 平台与基线
 
-| 平台 | 预编译方式 | 基线 |
+| 平台 | 构建机 | 运行要求 |
 |---|---|---|
-| Linux x64 | 预编译（Ubuntu 24.04 / GCC 13 / glibc 2.39） | glibc 2.39，即 Ubuntu 24.04、Debian 13、Fedora 40+ |
-| Windows x64 | 预编译（MSVC 2022） | 仅依赖 Win32 API，不特殊要求 |
-| macOS Apple Silicon | 预编译（macOS latest runner） | macOS 11.0+ |
-| **Darwin x64（Intel Mac）** | **无预编译** | **从源码构建** |
-| 其他 | 无 | 从源码构建 |
+| Linux x64 | ubuntu-24.04 | glibc 2.39 及以上（Ubuntu 24.04+、Debian 13+、Fedora 40+） |
+| Windows x64 | windows-latest（MSVC） | — |
+| macOS Apple Silicon | macos-latest | — |
+| macOS Intel | 暂无 | 从源码构建（见 README）|
 
-## 历史与变更
+## 为什么不是 glibc 2.35、为什么没有 Intel Mac
 
-v0.1.0 时，Linux 包曾声称 glibc 2.35 基线但实际 CI 在 ubuntu-22.04 上一直失败（ORT 预编译库引用更新的符号）。v0.2.2 起改为：
-- Linux 构建在 ubuntu-24.04，glibc 2.39 基线
-- Mac 四平台都改为 CI 自动编译发布，不再需要手动干预
-- 验证通过自动推送到 npm，无需手动命令
+向量检索依赖的 ONNX Runtime 来自 ort-sys 下载的 pyke 预编译静态库：
 
-Intel Mac 用户若需要预编译包，当前需自己从源码构建 ORT 并编译引擎。
+- Linux 版用较新的工具链构建，引用 `__isoc23_*` 与 GCC 13 的 libstdc++ 符号，在 ubuntu-22.04（glibc 2.35）上链接失败，所以构建机定为 ubuntu-24.04。v0.1.0 线上的 Linux 包实际也是在 24.04 上构建的。
+- pyke 不提供 `x86_64-apple-darwin` 的预编译库（`no prebuilt binaries available for target x86_64-apple-darwin`）。要支持 Intel Mac，需要在 CI 里从源码编译 ONNX Runtime 并通过 `ORT_LIB_LOCATION` 交给 ort-sys，见 [#4](https://github.com/Thatgfsj-little/codeidx/issues/4)。
