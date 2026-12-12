@@ -20,6 +20,12 @@ use targets::{Candidates, Definition};
 #[path = "call_graph_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    static RESOLVED_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RESOLVED_SITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallConfidence {
     Unique,
@@ -135,10 +141,9 @@ fn snapshot(conn: &Connection) -> rusqlite::Result<CallGraph> {
     Ok(graph)
 }
 
-pub(crate) fn old_definitions(
-    conn: &Connection,
-    path: &str,
-) -> rusqlite::Result<BTreeSet<(String, String)>> {
+pub(crate) type Names = BTreeSet<(String, String)>;
+
+pub(crate) fn old_definitions(conn: &Connection, path: &str) -> rusqlite::Result<Names> {
     let mut stmt = conn.prepare_cached(
         "SELECT source_lang, name FROM symbols WHERE rel_path = ?1 AND kind IN ('fn', 'method')",
     )?;
@@ -155,16 +160,15 @@ pub(crate) fn remove_sites(conn: &Connection, path: &str) -> rusqlite::Result<()
     Ok(())
 }
 
-pub(crate) fn replace_sites(
+/// Stage the sites without resolving them. Only successful files contribute names.
+pub(crate) fn insert_sites(
     conn: &Connection,
     parsed: &ParsedFile,
     calls: Option<&[CallSite]>,
     lang: &str,
-    mut dirty: BTreeSet<(String, String)>,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Names> {
     let path = parsed.rel_path.as_str();
-    remove_sites(conn, path)?;
-    dirty.extend(old_definitions(conn, path)?);
+    let mut dirty = Names::new();
     let mut spans = conn.prepare_cached(
         "SELECT start_line, end_line, id FROM symbols
          WHERE rel_path = ?1 AND kind IN ('fn', 'method') ORDER BY id",
@@ -232,13 +236,18 @@ pub(crate) fn replace_sites(
             }
         }
     }
-    rebuild_names(conn, dirty)
+    Ok(dirty)
 }
 
-pub(crate) fn rebuild_names(
-    conn: &Connection,
-    names: BTreeSet<(String, String)>,
-) -> rusqlite::Result<()> {
+pub(crate) fn build_initial(conn: &Connection, names: Names) -> rusqlite::Result<()> {
+    resolve_names(conn, names, false)
+}
+
+pub(crate) fn rebuild_names(conn: &Connection, names: Names) -> rusqlite::Result<()> {
+    resolve_names(conn, names, true)
+}
+
+fn resolve_names(conn: &Connection, names: Names, incremental: bool) -> rusqlite::Result<()> {
     let mut sites = conn.prepare_cached(
         "SELECT id, rel_path, target_kind, qualifier FROM call_sites
          WHERE source_lang = ?1 AND name = ?2 AND target_kind <> 'unresolved'",
@@ -257,6 +266,8 @@ pub(crate) fn rebuild_names(
     for (lang, name) in names {
         let mut sites = sites.query(params![lang, name])?;
         let Some(first) = sites.next()? else { continue };
+        #[cfg(test)]
+        RESOLVED_NAMES.set(RESOLVED_NAMES.get() + 1);
         let definitions = defs
             .query_map(params![lang, name], |row| {
                 Ok(Definition {
@@ -271,6 +282,8 @@ pub(crate) fn rebuild_names(
         let mut resolved = HashMap::new();
         let mut current = Some(first);
         while let Some(row) = current {
+            #[cfg(test)]
+            RESOLVED_SITES.set(RESOLVED_SITES.get() + 1);
             let site_id: i64 = row.get(0)?;
             let path = row.get_ref(1)?.as_str()?;
             let kind = row.get_ref(2)?.as_str()?;
@@ -281,8 +294,13 @@ pub(crate) fn rebuild_names(
                     Candidates::select(&definitions, path, kind, qualifier.as_deref())
                 })
                 .view();
-            clear.execute([site_id])?;
-            update.execute(params![count as i64, confidence, site_id])?;
+            if incremental {
+                clear.execute([site_id])?;
+            }
+            // New sites already default to (0, unresolved) and have no old edges.
+            if incremental || count != 0 {
+                update.execute(params![count as i64, confidence, site_id])?;
+            }
             for (ordinal, target) in targets.iter().enumerate() {
                 write.execute(params![site_id, target, ordinal as i64])?;
             }

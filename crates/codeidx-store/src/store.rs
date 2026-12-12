@@ -1,10 +1,11 @@
 //! Store 主体：结构定义、生命周期与除检索外的全部读写方法。
 //!
-//! 并发模型：单 `Mutex<Connection>`，每个方法"拿锁 → 完成 → 放锁"，
+//! 并发模型：初建批次独占 `&mut Store`，发布后通过单 `Mutex<Connection>` 串行访问，
 //! 读嵌入器时先取快照并释放读锁，再获取连接锁。注入时持有连接锁至发布嵌入器。
 
 #[cfg(feature = "vector")]
 use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(feature = "vector")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use std::sync::{Arc, RwLock};
 
 use codeidx_ast::{CallSite, ParsedFile, SymbolKind};
 use codeidx_protocol::{OutlineEntry, SymbolCode, ToolError};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 
 use crate::call_graph;
 #[cfg(feature = "vector")]
@@ -23,7 +24,7 @@ use crate::tokens;
 #[cfg(feature = "vector")]
 use crate::vec;
 
-/// 内存索引库（Issue #4 契约）。全部方法 `&self`，可跨线程共享。
+/// 内存索引库（Issue #4 契约）。初建完成后可跨线程共享。
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
     /// 向量开关：true 时首次注入 embedder 后建 vec0 虚表并维护向量列。
@@ -39,6 +40,84 @@ pub struct Store {
     /// 嵌入器注入点（None = 纯 FTS5）。写入与检索只做快照式读取。
     #[cfg(feature = "vector")]
     pub(crate) embedder: RwLock<Option<Arc<dyn Embedder>>>,
+}
+
+#[cfg(feature = "vector")]
+#[derive(Default)]
+struct FileVectors {
+    reusable: HashMap<vec::ReuseKey, Vec<u8>>,
+    pending: Vec<(i64, String)>,
+}
+
+/// 初建期间独占新库；未调用 `finish` 就丢弃会回滚整个批次。
+#[must_use]
+pub struct InitialIndex<'a> {
+    tx: Transaction<'a>,
+    names: call_graph::Names,
+    paths: HashSet<String>,
+    failed: Option<ToolError>,
+    #[cfg(feature = "vector")]
+    embedder: Option<Arc<dyn Embedder>>,
+}
+
+impl InitialIndex<'_> {
+    /// 每个路径只写一次。保存点隔离单文件错误；事务本身出错则禁止发布整个批次。
+    pub fn insert_file(
+        &mut self,
+        parsed: &ParsedFile,
+        calls: &[CallSite],
+    ) -> Result<(), ToolError> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        if self.paths.contains(&parsed.rel_path) {
+            return Err(ToolError::new("duplicate path in initial index"));
+        }
+        let mut fatal = |err| {
+            let err = sqlite_err(err);
+            self.failed = Some(err.clone());
+            err
+        };
+        #[cfg(feature = "vector")]
+        let mut vectors = self.embedder.as_ref().map(|_| FileVectors::default());
+        let savepoint = self.tx.savepoint().map_err(&mut fatal)?;
+        let names = Store::insert_file(
+            &savepoint,
+            parsed,
+            Some(calls),
+            #[cfg(feature = "vector")]
+            vectors.as_mut(),
+        );
+        let names = match names {
+            Ok(names) => {
+                savepoint.commit().map_err(fatal)?;
+                names
+            }
+            Err(err) => {
+                // 默认 DropBehavior::Rollback；显式 finish 才能检测保存点回滚失败。
+                savepoint.finish().map_err(fatal)?;
+                return Err(err);
+            }
+        };
+        self.paths.insert(parsed.rel_path.clone());
+        self.names.extend(names);
+        // 每个保存点释放后即处理本文件，避免额外保留全库 chunk 文本和向量。
+        #[cfg(feature = "vector")]
+        if let (Some(em), Some(vectors)) = (&self.embedder, vectors) {
+            vec::write_pending_vectors(&self.tx, em.as_ref(), &vectors.pending);
+        }
+        Ok(())
+    }
+
+    /// 全部定义已就位，按语言和名字一次性解边；失败不提交半张图。
+    pub fn finish(self) -> Result<(), ToolError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        call_graph::build_initial(&self.tx, self.names).map_err(sqlite_err)?;
+        self.tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
 }
 
 /// 库内统计计数。
@@ -186,6 +265,33 @@ impl Store {
         self.embedder.read().ok().and_then(|guard| guard.clone())
     }
 
+    /// 仅供挂载时在空库上使用，不允许跳过已有调用点的增量维护。
+    pub fn initial_index(&mut self) -> Result<InitialIndex<'_>, ToolError> {
+        #[cfg(feature = "vector")]
+        let embedder = self.embedder_snapshot().filter(|_| self.enable_vector);
+        let conn = self.conn.get_mut().map_err(|_| poisoned())?;
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let populated: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM symbols) OR EXISTS(SELECT 1 FROM call_sites)
+                     OR EXISTS(SELECT 1 FROM chunks) OR EXISTS(SELECT 1 FROM refs)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if populated {
+            return Err(ToolError::new("initial index requires an empty store"));
+        }
+        Ok(InitialIndex {
+            tx,
+            names: Default::default(),
+            paths: HashSet::new(),
+            failed: None,
+            #[cfg(feature = "vector")]
+            embedder,
+        })
+    }
+
     /// 单事务替换一个文件的全部索引数据：先删该 rel_path 的旧
     /// symbols/refs/chunks/fts（及向量启用时的 vec_chunks）行，再写入
     /// 新数据。同文件重复调用幂等。
@@ -220,14 +326,14 @@ impl Store {
         let mut conn = self.conn.lock().map_err(|_| poisoned())?;
         // 复用集必须先于 DELETE chunks 读出（F2.4：未变 chunk 不重 embed）。
         #[cfg(feature = "vector")]
-        let reusable: HashMap<vec::ReuseKey, Vec<u8>> = if vector_active {
-            vec::read_reusable_vectors(&conn, &parsed.rel_path)
-        } else {
-            HashMap::new()
-        };
+        let mut vectors = vector_active.then(|| FileVectors {
+            reusable: vec::read_reusable_vectors(&conn, &parsed.rel_path),
+            pending: Vec::new(),
+        });
         let tx = conn.transaction().map_err(sqlite_err)?;
-        let dirty_calls = call_graph::old_definitions(&tx, &parsed.rel_path).map_err(sqlite_err)?;
-        let source_lang = format!("{:?}", parsed.lang);
+        let mut dirty_calls =
+            call_graph::old_definitions(&tx, &parsed.rel_path).map_err(sqlite_err)?;
+        call_graph::remove_sites(&tx, &parsed.rel_path).map_err(sqlite_err)?;
         // 1) 清旧：fts → vec_chunks → chunks（DELETE 依赖 chunks 子查询）。
         tx.execute(
             "DELETE FROM fts WHERE rowid IN (SELECT id FROM chunks WHERE rel_path = ?1)",
@@ -257,12 +363,39 @@ impl Store {
             params![parsed.rel_path],
         )
         .map_err(sqlite_err)?;
-        // 2) 写新：symbols / refs。
+        dirty_calls.extend(Self::insert_file(
+            &tx,
+            parsed,
+            calls,
+            #[cfg(feature = "vector")]
+            vectors.as_mut(),
+        )?);
+        // 定义增删也会改变其它文件中同名调用点的候选。
+        dirty_calls.extend(call_graph::old_definitions(&tx, &parsed.rel_path).map_err(sqlite_err)?);
+        call_graph::rebuild_names(&tx, dirty_calls).map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        #[cfg(feature = "vector")]
+        if let (Some(em), Some(vectors)) = (&embedder, vectors) {
+            vec::write_pending_vectors(&conn, em.as_ref(), &vectors.pending);
+        }
+        Ok(())
+    }
+
+    /// 初建和增量共用的写入路径。调用方负责事务边界、旧行清理与解边时机。
+    fn insert_file(
+        tx: &Connection,
+        parsed: &ParsedFile,
+        calls: Option<&[CallSite]>,
+        #[cfg(feature = "vector")] mut vectors: Option<&mut FileVectors>,
+    ) -> Result<call_graph::Names, ToolError> {
+        let source_lang = format!("{:?}", parsed.lang);
+        let mut symbols = tx.prepare_cached(
+            "INSERT INTO symbols(rel_path, name, kind, start_line, end_line, signature, parent, source_lang)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        ).map_err(sqlite_err)?;
         for s in &parsed.symbols {
-            tx.execute(
-                "INSERT INTO symbols(rel_path, name, kind, start_line, end_line, signature, parent, source_lang)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
+            symbols
+                .execute(params![
                     parsed.rel_path,
                     s.name,
                     kind_to_lower(s.kind),
@@ -271,52 +404,53 @@ impl Store {
                     s.signature,
                     s.parent,
                     source_lang
-                ],
-            )
-            .map_err(sqlite_err)?;
+                ])
+                .map_err(sqlite_err)?;
         }
+        let mut refs = tx
+            .prepare_cached("INSERT INTO refs(rel_path, name, line) VALUES (?1, ?2, ?3)")
+            .map_err(sqlite_err)?;
         for r in &parsed.refs {
-            tx.execute(
-                "INSERT INTO refs(rel_path, name, line) VALUES (?1, ?2, ?3)",
-                params![parsed.rel_path, r.name, r.line],
-            )
-            .map_err(sqlite_err)?;
+            refs.execute(params![parsed.rel_path, r.name, r.line])
+                .map_err(sqlite_err)?;
         }
-        call_graph::replace_sites(&tx, parsed, calls, &source_lang, dirty_calls)
-            .map_err(sqlite_err)?;
-        // 3) 写新：chunks + fts +（向量激活时）复用或收集待嵌入。
-        //    fts.rowid 与 chunk.id 对齐；tokens 为分词辅助列。
-        #[cfg(feature = "vector")]
-        let mut pending: Vec<(i64, String)> = Vec::new();
-        for c in &parsed.chunks {
-            tx.execute(
+        let names =
+            call_graph::insert_sites(tx, parsed, calls, &source_lang).map_err(sqlite_err)?;
+        // fts.rowid 与 chunk.id 对齐；tokens 为分词辅助列。
+        let mut chunks = tx
+            .prepare_cached(
                 "INSERT INTO chunks(rel_path, symbol, start_line, end_line, content_hash, text)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
+            )
+            .map_err(sqlite_err)?;
+        let mut fts = tx
+            .prepare_cached(
+                "INSERT INTO fts(rowid, chunk_id, body, tokens) VALUES (?1, ?1, ?2, ?3)",
+            )
+            .map_err(sqlite_err)?;
+        for c in &parsed.chunks {
+            chunks
+                .execute(params![
                     parsed.rel_path,
                     c.symbol,
                     c.start_line,
                     c.end_line,
                     c.content_hash,
                     c.text
-                ],
-            )
-            .map_err(sqlite_err)?;
+                ])
+                .map_err(sqlite_err)?;
             let chunk_id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO fts(rowid, chunk_id, body, tokens) VALUES (?1, ?1, ?2, ?3)",
-                params![chunk_id, c.text, tokens::tokens_column(&c.text)],
-            )
-            .map_err(sqlite_err)?;
+            fts.execute(params![chunk_id, c.text, tokens::tokens_column(&c.text)])
+                .map_err(sqlite_err)?;
             #[cfg(feature = "vector")]
-            if vector_active {
+            if let Some(vectors) = &mut vectors {
                 let key = (
                     c.symbol.clone(),
                     c.start_line,
                     c.end_line,
                     c.content_hash.clone(),
                 );
-                match reusable.get(&key) {
+                match vectors.reusable.get(&key) {
                     // 哈希缓存命中：旧向量直接复用，零 embed 开销（F2.4）。
                     Some(blob) => {
                         tx.execute(
@@ -326,17 +460,11 @@ impl Store {
                         .map_err(sqlite_err)?;
                     }
                     // 新 / 变更 / 曾嵌入失败的 chunk：待嵌入批。
-                    None => pending.push((chunk_id, c.text.clone())),
+                    None => vectors.pending.push((chunk_id, c.text.clone())),
                 }
             }
         }
-        tx.commit().map_err(sqlite_err)?;
-        // 4) 事务提交后批嵌入（锁内、事务外）：失败仅警告不回滚 FTS。
-        #[cfg(feature = "vector")]
-        if let Some(em) = &embedder {
-            vec::write_pending_vectors(&conn, em.as_ref(), &pending);
-        }
-        Ok(())
+        Ok(names)
     }
 
     /// 删除一个文件的全部索引数据（symbols/refs/chunks/fts 行）。

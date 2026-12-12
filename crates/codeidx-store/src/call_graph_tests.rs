@@ -7,6 +7,101 @@ fn put(store: &Store, lang: Lang, file: &str, source: &str) {
 }
 
 #[test]
+fn initial_graph_resolves_once_and_matches_incremental_edges_after_changes() {
+    let mut batch = Store::new(false).unwrap();
+    let reference = Store::new(false).unwrap();
+    let mut input = (0..32)
+        .map(|i| {
+            parse_file_with_calls(
+                Lang::Rust,
+                &format!("caller{i}.rs"),
+                &format!("fn task{i}() {{ run(); run(); }}"),
+            )
+        })
+        .collect::<Vec<_>>();
+    input.push(parse_file_with_calls(Lang::Rust, "one.rs", "fn run() {}"));
+    input.push(parse_file_with_calls(
+        Lang::Python,
+        "other.py",
+        "def run(): pass\ndef main(): run()",
+    ));
+    for (file, calls) in &input {
+        reference.replace_file_with_calls(file, calls).unwrap();
+    }
+    super::RESOLVED_NAMES.set(0);
+    super::RESOLVED_SITES.set(0);
+    let mut index = batch.initial_index().unwrap();
+    for (file, calls) in &input {
+        index.insert_file(file, calls).unwrap();
+    }
+    assert_eq!(super::RESOLVED_SITES.get(), 0);
+    index.finish().unwrap();
+    assert_eq!(super::RESOLVED_NAMES.get(), 2);
+    assert_eq!(super::RESOLVED_SITES.get(), 65);
+    let check = |expected: usize| {
+        let a = reference.call_graph().unwrap();
+        let b = batch.call_graph().unwrap();
+        assert_eq!(a.symbols, b.symbols);
+        assert_eq!(a.sites, b.sites);
+        let rust_sites = b
+            .sites
+            .iter()
+            .filter(|s| s.rel_path.ends_with(".rs"))
+            .collect::<Vec<_>>();
+        assert_eq!(rust_sites.len(), 64);
+        assert!(rust_sites.iter().all(|s| s.candidate_count == expected));
+        for target in b
+            .symbols
+            .iter()
+            .filter(|s| s.name == "run" && s.rel_path.ends_with(".rs"))
+        {
+            let incoming = rust_sites
+                .iter()
+                .filter(|s| s.candidates.contains(&target.id))
+                .count();
+            assert_eq!(incoming, 64);
+        }
+    };
+    check(1);
+    for store in [&batch, &reference] {
+        put(store, Lang::Rust, "two.rs", "fn run() {}");
+    }
+    check(2);
+    for store in [&batch, &reference] {
+        store.remove_file("one.rs").unwrap();
+    }
+    check(1);
+    for store in [&batch, &reference] {
+        store.remove_file("two.rs").unwrap();
+    }
+    check(0);
+}
+
+#[test]
+fn initial_index_rolls_back_unfinished_batches_and_isolates_failed_files() {
+    let mut store = Store::new(false).unwrap();
+    let (file, calls) = parse_file_with_calls(Lang::Rust, "a.rs", "fn good() { run(); }");
+    {
+        let mut index = store.initial_index().unwrap();
+        index.insert_file(&file, &calls).unwrap();
+        assert!(index.insert_file(&file, &calls).is_err());
+    }
+    assert_eq!(store.stats().symbols, 0);
+    assert!(store.call_graph().unwrap().sites.is_empty());
+    store.conn.lock().unwrap().execute_batch("CREATE TRIGGER skip_bad BEFORE INSERT ON chunks WHEN NEW.rel_path = 'bad.rs' BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+    let mut index = store.initial_index().unwrap();
+    let (bad, sites) = parse_file_with_calls(Lang::Rust, "bad.rs", "fn run() { good(); }");
+    assert!(index.insert_file(&bad, &sites).is_err());
+    index.insert_file(&file, &calls).unwrap();
+    index.finish().unwrap();
+    assert!(store.initial_index().is_err());
+    let graph = store.call_graph().unwrap();
+    assert_eq!((graph.symbols.len(), graph.sites.len()), (1, 1));
+    assert_eq!(graph.sites[0].confidence, CallConfidence::Unresolved);
+    assert!(!store.search_keyword("good", 1).unwrap().is_empty());
+}
+
+#[test]
 fn unchanged_callers_track_definition_insert_ambiguity_and_deletion() {
     let store = Store::new(false).unwrap();
     put(

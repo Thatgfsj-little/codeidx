@@ -53,6 +53,8 @@ ast, protocol  // 叶子 crate，无内部依赖
 - Cargo 默认启用 `vector`。MCP 与 TUI 将该特性传给 project 和 store，精简构建仅执行 FTS5 关键词检索并在协议回执中说明降级原因。
 - LSP 子进程：tokio::process::Command + stdio JSON-RPC
 
+首次挂载通过 `Store::initial_index` 独占空库。每个文件在独立保存点内写入符号、引用、调用点和检索块，失败则回滚该文件。`finish` 按 `(source_lang, name)` 去重后解析调用边，整批提交成功才能发布。后续同步仍使用单文件事务，按新旧定义及新增调用点更新受影响的边。`call_graph_tests.rs` 比较两条写入路径的调用者、候选目标、置信度及增删后的结果。
+
 ## 4. MCP 工具契约（对外接口，黑盒验收基准）
 
 传输：stdio，JSON-RPC 2.0，一行一条 JSON 消息（LSP 式 Content-Length 头不使用）。

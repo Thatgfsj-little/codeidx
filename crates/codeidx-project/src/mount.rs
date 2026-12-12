@@ -173,7 +173,7 @@ fn resolve_vector_with(
 ///
 /// 流程：向量裁决（编译特性 + 开关 + 环境变量 + 模型单例）→ VmRSS 采样 → walker
 /// 收集（含三类跳过计数）→ rayon 并行加载（binary 计数在此收敛）→
-/// Store 建库并逐文件 replace_file（单文件失败跳过）→ 汇总。
+/// Store 批量写入（单文件失败跳过）→ 统一解边并提交 → 汇总。
 pub(crate) fn build_context(
     root: &Path,
     enable_vector: bool,
@@ -215,7 +215,7 @@ pub(crate) fn build_context(
     progress.check_cancelled()?;
     progress.set_phase(PHASE_INDEXING);
 
-    let store = Store::new(vector_requested)?;
+    let mut store = Store::new(vector_requested)?;
     #[cfg(feature = "vector")]
     if let Some(e) = embedder {
         store.set_embedder(Some(e));
@@ -231,6 +231,7 @@ pub(crate) fn build_context(
     let mut skipped_binary = 0u64;
     let mut skipped_oversize = outcome.skipped_oversize;
     let mut skipped_other = 0usize;
+    let mut index = store.initial_index()?;
     for lf in loaded {
         progress.check_cancelled()?;
         progress.files_indexed.fetch_add(1, Ordering::Relaxed);
@@ -250,18 +251,19 @@ pub(crate) fn build_context(
                 continue;
             }
         };
-        if let Err(err) = store.replace_file_with_calls(&lf.parsed, &lf.calls) {
+        if let Err(err) = index.insert_file(&lf.parsed, &lf.calls) {
             skipped_other += 1;
             tracing::warn!(
                 rel = %lf.parsed.rel_path,
                 error = %err.message,
-                "replace_file failed; skipping file"
+                "insert_file failed; skipping file"
             );
             continue;
         }
         files.insert(lf.parsed.rel_path.clone(), lf.record);
         parsed.insert(lf.parsed.rel_path.clone(), lf.parsed);
     }
+    index.finish()?;
     let symbols = store.stats().symbols;
     let mem_est_mb = match (rss_before, vm_rss_kb()) {
         (Some(before), Some(after)) => (after as f64 - before as f64) / 1024.0,
