@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -44,7 +44,9 @@ try {
     params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "npm-smoke", version: "1" } } });
   const response = JSON.parse(installed("codeidx-mcp", [], request + "\n").trim());
   assert.equal(response.id, 1);
-  assert.ok(response.result?.serverInfo?.name, "missing MCP server info");
+  const manifest = JSON.parse(readFileSync(join(cwd, "node_modules", "@thatgfsj", "codeidx", "package.json"), "utf8"));
+  assert.equal(response.result?.serverInfo?.name, "codeidx-mcp");
+  assert.equal(response.result.serverInfo.version, manifest.version, "MCP and launcher versions differ");
   installed("codeidx-tui", ["--selftest"]);
   console.log(`Installed npm tarballs passed MCP and TUI smoke on ${platform}`);
 } finally {

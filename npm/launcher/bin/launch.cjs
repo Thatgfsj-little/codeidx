@@ -5,7 +5,7 @@ module.exports = function launch(name) {
   const fail = message => { console.error(name + ': ' + message); process.exitCode = 1; };
   const pkg = '@thatgfsj/codeidx-' + platform;
   if (!Object.hasOwn(require('../package.json').optionalDependencies, pkg)) {
-    return fail('unsupported platform ' + platform + '; build from https://github.com/Thatgfsj/codeidx');
+    return fail('unsupported platform ' + platform + '; build from https://github.com/Thatgfsj-little/codeidx');
   }
   if (process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime) {
     return fail('the Linux npm binary requires glibc; build from source for other environments');
