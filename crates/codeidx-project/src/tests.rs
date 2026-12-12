@@ -177,6 +177,8 @@ fn sync_reconciles_add_modify_remove() {
     assert_eq!(report.modified, 1, "modified: {report:?}");
     assert_eq!(report.removed, 1, "removed: {report:?}");
     assert_eq!(report.files, 6, "6 + 1 - 1 = 6");
+    assert_eq!((report.files_read, report.files_hashed), (6, 6));
+    assert_eq!((report.files_parsed, report.files_written), (2, 2));
 
     mgr.with_project(&root, |ctx| {
         // 新文件已入库可检索。
@@ -213,9 +215,11 @@ fn sync_reconciles_add_modify_remove() {
     })
     .expect("with_project after sync");
 
-    // 无变更的二次 sync 全零（幂等）。
+    // 二次同步仍复核所有内容，但不解析、不写索引。
     let again = mgr.sync(&root).expect("second sync");
     assert_eq!((again.added, again.modified, again.removed), (0, 0, 0));
+    assert_eq!((again.files_read, again.files_hashed), (6, 6));
+    assert_eq!((again.files_parsed, again.files_written), (0, 0));
 
     mgr.unmount(&root).expect("cleanup unmount");
     fs::remove_dir_all(&root).ok();
@@ -664,7 +668,10 @@ fn manual_sync_rehashes_without_git() {
         .unwrap()
         .set_modified(mtime)
         .unwrap();
-    assert_eq!(mgr.sync(&root).unwrap().modified, 1);
+    let report = mgr.sync(&root).unwrap();
+    assert_eq!(report.modified, 1);
+    assert_eq!((report.files_read, report.files_hashed), (6, 6));
+    assert_eq!((report.files_parsed, report.files_written), (1, 1));
     assert_ne!(mgr.list()[0].content_fingerprint, before);
     mgr.unmount(&root).unwrap();
     fs::remove_dir_all(root).ok();

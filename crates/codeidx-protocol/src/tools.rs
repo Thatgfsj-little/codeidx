@@ -419,6 +419,18 @@ pub struct SyncReport {
     pub files: u64,
     /// 同步耗时（毫秒）。
     pub elapsed_ms: u64,
+    /// 本轮尝试读取的源文件数（含读取失败）。
+    #[serde(default)]
+    pub files_read: u64,
+    /// 读取并通过二进制、大小检查后完成内容哈希的文件数。
+    #[serde(default)]
+    pub files_hashed: u64,
+    /// 运行解析及调用提取的文件数（含随后写入失败的文件）。
+    #[serde(default)]
+    pub files_parsed: u64,
+    /// 成功写入新索引的文件数（新增或修改，删除另计 removed）。
+    #[serde(default)]
+    pub files_written: u64,
     /// 重建失败文件总数（读取失败 / 二进制 / 超限 / 入库失败）。
     pub failed: u64,
     /// 重建失败文件相对路径列表（上限 20）。
