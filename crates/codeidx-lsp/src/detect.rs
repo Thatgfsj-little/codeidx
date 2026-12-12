@@ -27,6 +27,7 @@ pub(crate) fn language_id(lang: Lang) -> &'static str {
     match lang {
         Lang::Rust => "rust",
         Lang::Python => "python",
+        Lang::GdScript => "gdscript",
         Lang::TypeScript => "typescript",
         Lang::JavaScript => "javascript",
         Lang::Go => "go",
@@ -70,7 +71,7 @@ pub(crate) fn server_candidates(lang: Lang) -> &'static [ServerSpec] {
         Lang::Java => &SERVER_JAVA,
         Lang::C | Lang::Cpp => &SERVER_C,
         Lang::Dart => &SERVER_DART,
-        Lang::Kotlin | Lang::CSharp | Lang::Php | Lang::Html => &[],
+        Lang::Kotlin | Lang::CSharp | Lang::Php | Lang::Html | Lang::GdScript => &[],
     }
 }
 

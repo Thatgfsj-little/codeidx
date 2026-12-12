@@ -530,6 +530,7 @@ async fn unconfigured_language_server_is_a_distinct_error() {
         (Lang::CSharp, "csharp", "Main.cs"),
         (Lang::Php, "php", "main.php"),
         (Lang::Html, "html", "index.html"),
+        (Lang::GdScript, "gdscript", "player.gd"),
     ] {
         let err = bridge
             .definition(root, lang, file, 1, 0, "")

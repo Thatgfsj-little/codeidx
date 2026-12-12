@@ -30,6 +30,11 @@ pub struct LspBridge {
 }
 
 impl LspBridge {
+    /// 是否接入了该语言的外部服务器，不探测 PATH 或启动进程。
+    pub fn is_configured(lang: Lang) -> bool {
+        !crate::detect::server_candidates(lang).is_empty()
+    }
+
     /// 构造桥；`idle_secs` 为空闲回收阈值（秒）。
     ///
     /// 生产入口应从环境变量 `CODEIDX_LSP_IDLE_SECS` 读取（默认 300），

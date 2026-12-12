@@ -72,6 +72,8 @@ fn kind_to_lower(kind: SymbolKind) -> &'static str {
         SymbolKind::Interface => "interface",
         SymbolKind::Enum => "enum",
         SymbolKind::Const => "const",
+        SymbolKind::Field => "field",
+        SymbolKind::Signal => "signal",
         SymbolKind::Type => "type",
         SymbolKind::Module => "module",
         SymbolKind::Other => "other",

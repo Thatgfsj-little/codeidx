@@ -9,7 +9,7 @@ use crate::types::Lang;
 
 /// 按文件扩展名推断语言。
 ///
-/// 覆盖 `.rs/.py/.ts/.tsx/.js/.jsx/.mjs/.go/.java/.c/.h/.cpp/.cc/.hpp/.dart/.php/.html/.htm`；
+/// 覆盖 `.rs/.py/.gd/.ts/.tsx/.js/.jsx/.mjs/.go/.java/.c/.h/.cpp/.cc/.hpp/.kt/.kts/.cs/.dart/.php/.html/.htm`；
 /// 其余扩展名返回 `None`。JavaScript 复用 TypeScript 的 TSX 变体解析。
 pub fn detect_lang(path: &str) -> Option<Lang> {
     let ext = path.rsplit('.').next()?;
@@ -20,6 +20,7 @@ pub fn detect_lang(path: &str) -> Option<Lang> {
     match ext {
         "rs" => Some(Lang::Rust),
         "py" => Some(Lang::Python),
+        "gd" => Some(Lang::GdScript),
         "ts" | "tsx" => Some(Lang::TypeScript),
         "js" | "jsx" | "mjs" => Some(Lang::JavaScript),
         "go" => Some(Lang::Go),
@@ -40,6 +41,7 @@ pub fn language_of(lang: Lang) -> Language {
     match lang {
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
+        Lang::GdScript => tree_sitter_gdscript::LANGUAGE.into(),
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         // JS 用 TSX 变体：可同时容忍 JSX 与纯脚本语法。
         Lang::JavaScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
@@ -58,7 +60,7 @@ pub fn language_of(lang: Lang) -> Language {
 /// 该语言的行注释前缀（用于 chunk 上下文注入）。
 pub fn comment_prefix(lang: Lang) -> &'static str {
     match lang {
-        Lang::Python => "#",
+        Lang::Python | Lang::GdScript => "#",
         _ => "//",
     }
 }
@@ -118,6 +120,7 @@ mod tests {
         for lang in [
             Lang::Rust,
             Lang::Python,
+            Lang::GdScript,
             Lang::TypeScript,
             Lang::JavaScript,
             Lang::Go,
