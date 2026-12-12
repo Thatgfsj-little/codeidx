@@ -10,7 +10,7 @@
 - 全局轻量常驻：启动零扫描、零模型、零 LSP，空闲 RSS < 15MB。
 - 显式挂载：仅 `mount_project(path)` 后才初始化该项目内存索引。
 - 纯内存态：一切索引存于 SQLite `:memory:`；目标项目目录不残留任何缓存文件。
-- 后台挂载：`mount_project` 的构建在独立线程执行（`mount_jobs.rs`），调用线程最多等待 `wait_ms`。超时返回 `status=mounting` 与进度原子量快照；同一路径的重复调用接续同一任务（DashMap 按根路径去重）。构建线程拿不到 `&ProjectManager`，只产出待登记的上下文，登记进挂载表一律回到调用线程完成，因此后台线程不会持有 projects 写锁。unmount 对进行中任务置作废标志，结果到达后丢弃不上线。
+- 后台挂载：`mount_project` 的构建在独立线程执行（`mount_jobs.rs`），调用线程最多等待 `wait_ms`。超时返回 `status=mounting` 与进度原子量快照；同一路径的重复调用接续同一代任务（沿用首个请求的配置），多个等待者共享完成报告。构建线程拿不到 `&ProjectManager`，只产出待登记的上下文，登记进挂载表一律回到调用线程完成，因此后台线程不会持有 projects 写锁。unmount 在生命周期锁内摘除该代任务、唤醒等待者并摘除已挂载上下文，锁外释放未领取的结果。重挂无需等待旧线程退出。解析和写入在文件间检查取消；在途的扫描、模型初始化及单次调用不能强制中断。旧句柄不能发布或移除新一代。
 - 卸载释放：`unmount_project(path)` 销毁内存库并 kill 关联 LSP 子进程；Linux glibc 上随后 `malloc_trim(0)` 把空闲堆页还给系统。索引数据立即释放，但 tree-sitter 语言库、SQLite 页缓存等首次挂载的一次性初始化内存常驻进程，不随卸载回落到空闲水平。SIGINT/SIGTERM 优雅清理全部子进程后退出。
 - 平台支持：Linux 一线支持（全功能实测）；macOS 理论支持；Windows 已知不支持项（SIGTERM / /proc / mallopt）见 docs/COMPAT.md 支持矩阵。
 

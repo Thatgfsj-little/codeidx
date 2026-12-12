@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,7 @@ use codeidx_protocol::ToolError;
 use codeidx_store::Store;
 use dashmap::DashMap;
 
-use crate::mount_jobs::{MountJobs, MountPoll, MountingInfo};
+use crate::mount_jobs::{MountJobs, MountTicket, MountingInfo};
 use crate::{compare, mount, provenance, sync, walker, watcher};
 
 /// mount_async 的两种成功结果：完成（已上线）或进行中（后台继续）。
@@ -95,7 +94,7 @@ pub struct ProjectManager {
     pub(crate) jobs: MountJobs,
 }
 
-struct MountedProject {
+pub(crate) struct MountedProject {
     // 先停止监听，再释放上下文。工作线程只持有上下文的弱引用。
     _watcher: Option<watcher::ProjectWatcher>,
     context: Arc<RwLock<ProjectContext>>,
@@ -151,39 +150,35 @@ impl ProjectManager {
         enable_vector: bool,
         auto_sync: bool,
     ) -> Result<MountReport, ToolError> {
-        let root = Self::canonical_root(path)?;
-        self.mount_root(
-            &root,
-            enable_vector,
-            auto_sync,
-            &mount::MountProgress::default(),
-        )
+        match self.mount_async(path, enable_vector, auto_sync, Duration::MAX)? {
+            MountOutcome::Mounted(report) => Ok(*report),
+            MountOutcome::Mounting(_) => Err(ToolError::new("mount wait expired")),
+        }
     }
 
-    /// 已规范化根路径的挂载主体（同步与后台挂载共用）。
-    pub(crate) fn mount_root(
+    /// 先登记挂载，再由句柄等待；同代任务沿用首个请求的配置。
+    pub fn begin_mount(
         &self,
-        root: &Path,
+        path: &Path,
         enable_vector: bool,
         auto_sync: bool,
-        progress: &mount::MountProgress,
-    ) -> Result<MountReport, ToolError> {
-        let prepared =
-            Self::build_prepared_inner(root.to_path_buf(), enable_vector, auto_sync, progress)?;
-        Ok(self.publish(prepared))
+    ) -> Result<MountTicket<'_>, ToolError> {
+        let root = Self::canonical_root(path)?;
+        Ok(self.jobs.start(self, root, move |root, progress| {
+            Self::build_prepared_inner(root, enable_vector, auto_sync, progress)
+        }))
     }
 
-    /// 把构建好的上下文登记进挂载表（只在调用线程执行，后台线程不碰此表）。
-    fn publish(&self, prepared: PreparedMount) -> MountReport {
-        // 插入直接替换旧挂载。旧监听只关联旧上下文，退出后才返回。
-        drop(self.projects.insert(
+    /// 在生命周期锁内替换，旧监听与上下文交由调用方在锁外释放。
+    pub(crate) fn publish(&self, prepared: PreparedMount) -> (MountReport, Option<MountedProject>) {
+        let old = self.projects.insert(
             prepared.root,
             MountedProject {
                 _watcher: prepared.watcher,
                 context: prepared.context,
             },
-        ));
-        prepared.report
+        );
+        (prepared.report, old)
     }
 
     /// mount_project 的后台挂载入口：最多等待 `budget`。
@@ -198,33 +193,8 @@ impl ProjectManager {
         auto_sync: bool,
         budget: Duration,
     ) -> Result<MountOutcome, ToolError> {
-        let root = Self::canonical_root(path)?;
-        let spawn_root = root.clone();
-        let poll = self.jobs.start_or_wait(&root, budget, move |progress| {
-            let (tx, rx) = mpsc::sync_channel(1);
-            // 独立线程：rayon 并行解析在其内部展开，不占用调用线程。
-            std::thread::Builder::new()
-                .name("codeidx-mount".into())
-                .spawn(move || {
-                    let built = ProjectManager::build_prepared_inner(
-                        spawn_root,
-                        enable_vector,
-                        auto_sync,
-                        progress.as_ref(),
-                    );
-                    // 接收端已消失（等待者放弃）时发送失败可忽略。
-                    let _ = tx.send(built);
-                })
-                .expect("spawn mount worker thread");
-            rx
-        });
-        match poll {
-            MountPoll::Ready(prepared) => {
-                Ok(MountOutcome::Mounted(Box::new(self.publish(*prepared))))
-            }
-            MountPoll::Failed(err) => Err(err),
-            MountPoll::Pending(info) => Ok(MountOutcome::Mounting(info)),
-        }
+        self.begin_mount(path, enable_vector, auto_sync)?
+            .wait(budget)
     }
 
     /// 全部进行中的后台挂载（list_mounted_projects 使用）。
@@ -257,6 +227,7 @@ impl ProjectManager {
             (built, git)
         });
         let mut built = built?;
+        progress.check_cancelled()?;
         built.context.provenance = provenance::with_git(git, &built.context.files);
         progress.set_phase(mount::PHASE_FINISHING);
         let provenance = built.context.provenance.clone();
@@ -294,9 +265,11 @@ impl ProjectManager {
     /// killed_lsps 由 handlers 层 LSP 桥填充（Phase 3，F3.4）。
     pub fn unmount(&self, path: &Path) -> Result<UnmountReport, ToolError> {
         let root = Self::canonical_root(path).map_err(|_| Self::not_mounted(path))?;
-        // 进行中的后台挂载：标记作废，完成后不再上线（见 mount_jobs.rs）。
-        let cancelled = self.jobs.cancel(&root);
-        let Some(removed) = self.projects.remove(&root) else {
+        // 取消/新代启动/发布与摘除已挂载上下文按单路径生命周期串行化。
+        let (cancelled, removed) = self
+            .jobs
+            .cancel_and_then(&root, || self.projects.remove(&root));
+        let Some(removed) = removed else {
             if cancelled {
                 return Ok(UnmountReport {
                     unmounted: true,
