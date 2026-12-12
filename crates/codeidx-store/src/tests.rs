@@ -461,6 +461,33 @@ impl Embedder for MockEmbedder {
     }
 }
 
+#[test]
+#[cfg(feature = "vector")]
+fn initial_index_keeps_vectors_for_incremental_reuse() {
+    let mut store = Store::new(true).unwrap();
+    let model = Arc::new(MockEmbedder::new());
+    store.set_embedder(Some(model.clone()));
+    let mut index = store.initial_index().unwrap();
+    let files = ["a", "b"].map(|name| {
+        codeidx_ast::parse_file_with_calls(
+            codeidx_ast::Lang::Rust,
+            &format!("{name}.rs"),
+            &format!("fn {name}() {{}}"),
+        )
+    });
+    for (file, sites) in &files {
+        index.insert_file(file, sites).unwrap();
+    }
+    index.finish().unwrap();
+    let embedded = model.texts_embedded.load(Ordering::SeqCst);
+    assert_eq!(embedded, 2);
+    for (file, sites) in &files {
+        store.replace_file_with_calls(file, sites).unwrap();
+    }
+    assert_eq!(model.texts_embedded.load(Ordering::SeqCst), embedded);
+    assert_eq!(store.search_vector("a", 2).unwrap().len(), 2);
+}
+
 /// 嵌入恒失败的 mock（replace_file 自愈路径断言用）。
 #[cfg(feature = "vector")]
 struct FailEmbedder;
