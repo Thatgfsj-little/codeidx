@@ -9,7 +9,7 @@ pub(crate) const FALLBACK_CHUNK_MAX_LINES: usize = 200;
 /// 按符号边界切块：
 /// - 每个符号一个整块（嵌套符号允许区间重叠，子块更精准、父块给全文上下文）；
 /// - 符号未覆盖的行段生成文件级兜底块（`symbol = None`，上限 200 行硬切）；
-/// - 每块头部注入一行上下文 `// file: <rel_path> symbol: <name>`（Python 用 `#`）。
+/// - 每块头部注入一行上下文 `// file: <rel_path> symbol: <name>`（Python、GDScript 用 `#`）。
 pub(crate) fn chunk_file(
     lang: Lang,
     rel_path: &str,

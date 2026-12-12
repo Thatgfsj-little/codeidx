@@ -6,6 +6,8 @@ use tree_sitter::Node;
 
 use crate::{call_targets, Lang, SymbolDef, SymbolKind};
 
+mod gdscript;
+
 /// Static evidence for choosing callable definitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallTarget {
@@ -17,6 +19,8 @@ pub enum CallTarget {
     Module(String),
     /// A specific free function in the same source file.
     LocalFunction(u32),
+    /// A specific method in the same source file, identified by its definition line.
+    LocalMethod(u32),
     /// No adequate candidate-selection evidence.
     Unresolved,
 }
@@ -70,6 +74,7 @@ pub(crate) fn extract_calls(
         .map(|s| s.name.as_str())
         .collect();
     let pointers = (lang == Lang::Rust).then(|| call_targets::RustPointers::new(root, text));
+    let mut scripts = gdscript::Scopes::default();
     let mut cursor = root.walk();
     loop {
         let node = cursor.node();
@@ -87,7 +92,13 @@ pub(crate) fn extract_calls(
         }
         if let Some(target) = invocation(lang, node) {
             let token = name_node(target);
-            let mut evidence = call_targets::classify(lang, node, target, text);
+            let mut evidence = if lang == Lang::GdScript {
+                scripts
+                    .resolve(node, target, text)
+                    .unwrap_or(CallTarget::Unresolved)
+            } else {
+                call_targets::classify(lang, node, target, text)
+            };
             if evidence == CallTarget::Bare
                 && token
                     .and_then(|n| text.get(n.byte_range()))
@@ -216,6 +227,7 @@ fn invocation(lang: Lang, node: Node<'_>) -> Option<Node<'_>> {
         (Lang::Php, "function_call_expression") => field(node, &["function"]),
         (Lang::CSharp, "invocation_expression") => field(node, &["function"]),
         (Lang::Python, "call") => field(node, &["function"]),
+        (Lang::GdScript, "call" | "attribute_call" | "base_call") => first_named(node),
         (Lang::Kotlin, "call_expression") => first_named(node),
         (Lang::Dart, "cascade_call_expression") => field(node, &["function", "property"]),
         (_, "call_expression") => field(node, &["function"]),

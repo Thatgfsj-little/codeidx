@@ -209,6 +209,10 @@ pub(crate) fn replace_sites(
                     local_line = line.to_string();
                     ("local_function", Some(local_line.as_str()))
                 }
+                CallTarget::LocalMethod(line) => {
+                    local_line = line.to_string();
+                    ("local_method", Some(local_line.as_str()))
+                }
                 CallTarget::Unresolved => ("unresolved", None),
             };
             insert(

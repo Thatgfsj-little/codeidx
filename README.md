@@ -284,7 +284,9 @@ src/main.rs    7–12  main
 
 ## 语言与平台
 
-Tree-sitter 支持 Rust、Python、TypeScript、JavaScript、Go、Java、C、C++、C#、Kotlin、Dart、PHP 和 HTML。HTML 索引带显式 `id` 的元素。PHP 索引常见声明与静态可识别引用。
+Tree-sitter 支持 Rust、Python、TypeScript、JavaScript、Go、Java、C、C++、C#、Kotlin、Dart、PHP、HTML 和 GDScript。HTML 索引带显式 `id` 的元素。PHP 索引常见声明与静态可识别引用。
+
+**Godot 4 GDScript（`.gd`）**：可搜索、读取和列出 `class_name` 声明、内部类、函数（含 `_init`）、成员变量、常量、信号、枚举和枚举项。`trace_calls` 可沿当前脚本或内部类中能唯一定位的 `foo()`、`self.foo()` 双向追踪；不会把其他脚本的同名函数、动态接收者、字符串 `call()` 或信号连接当作已确认的调用。暂不解析跨脚本继承、场景和资源，也未接入 Godot LSP；`lsp_*` 会明确报告未配置。示例见 [player.gd](tests/fixtures/gdscript-project/player.gd)。
 
 LSP 根据本机 `PATH` 查找外部服务器。Rust、Python 和 Go 已做端到端验证。Linux 和 Windows MSVC 的 MCP 已通过原生运行检查。Windows 的交互式终端界面和 macOS 的运行验收仍待验证；Ubuntu 22.04/npm 双 macOS 架构包处于本地实现及原生 CI 验收阶段，尚未发布。构建细节见[兼容性说明](docs/COMPAT.md)。
 

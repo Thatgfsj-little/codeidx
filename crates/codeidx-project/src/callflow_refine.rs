@@ -80,6 +80,11 @@ impl<'a> Refiner<'a> {
         else {
             return Resolution::Inconclusive;
         };
+        // Report the fallback without reading a file or spending a request on
+        // a language for which codeidx has no server integration.
+        if !LspBridge::is_configured(lang) {
+            return Resolution::Inconclusive;
+        }
         let zero_candidates = site.targets.is_empty();
         if self.attempted >= MAX_REQUESTS
             || (zero_candidates && self.zero_candidate_requests >= MAX_ZERO_CANDIDATE_REQUESTS)

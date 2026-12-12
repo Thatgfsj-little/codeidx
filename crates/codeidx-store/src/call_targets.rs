@@ -26,7 +26,7 @@ impl Candidates {
         qualifier: Option<&str>,
     ) -> Self {
         let mut result = Self::default();
-        let local_line = if kind == "local_function" {
+        let local_line = if matches!(kind, "local_function" | "local_method") {
             qualifier.and_then(|line| line.parse().ok())
         } else {
             None
@@ -34,11 +34,13 @@ impl Candidates {
         for def in definitions {
             let compatible = match kind {
                 "bare" => def.kind == "fn" && def.owner.is_none(),
-                "local_function" => {
-                    def.kind == "fn"
-                        && def.owner.is_none()
-                        && def.path == path
+                "local_function" | "local_method" => {
+                    def.path == path
                         && local_line == Some(def.start_line)
+                        && match kind {
+                            "local_function" => def.kind == "fn" && def.owner.is_none(),
+                            _ => def.kind == "method" && def.owner.is_some(),
+                        }
                 }
                 "owner" => {
                     def.kind == "method"

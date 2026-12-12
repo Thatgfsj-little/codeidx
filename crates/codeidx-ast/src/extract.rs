@@ -18,6 +18,7 @@ use crate::types::{Lang, SymbolDef, SymbolKind, SymbolRef};
 /// C / C++ 定义提取拆分至子模块 clang（见 extract/clang.rs）。
 mod clang;
 mod csharp;
+mod gdscript;
 mod html;
 mod kotlin;
 mod php;
@@ -151,6 +152,7 @@ impl<'a> Extractor<'a> {
             (Lang::CSharp, _) => self.csharp_container(node),
             (Lang::Php, _) => self.php_container(node),
             (Lang::Html, _) => self.html_container(node),
+            (Lang::GdScript, _) => self.gdscript_container(node),
             (Lang::Rust, "trait_item") => self.name_text(node),
             (Lang::Rust, "impl_item") => node
                 .child_by_field_name("type")
@@ -193,6 +195,7 @@ impl<'a> Extractor<'a> {
         match self.lang {
             Lang::Rust => self.handle_rust_def(node, kind, parent),
             Lang::Python => self.handle_python_def(node, kind, parent),
+            Lang::GdScript => self.handle_gdscript_def(node, parent),
             Lang::TypeScript | Lang::JavaScript => self.handle_ts_def(node, kind, parent),
             Lang::Go => self.handle_go_def(node, kind),
             Lang::Java => self.handle_java_def(node, kind, parent),
@@ -727,6 +730,7 @@ impl<'a> Extractor<'a> {
         let name = match self.lang {
             Lang::Kotlin => self.kotlin_ref(node),
             Lang::CSharp => self.csharp_ref(node),
+            Lang::GdScript => self.gdscript_ref(node),
             Lang::Php => self.php_ref(node),
             Lang::Html => None,
             _ => self.generic_ref(node),

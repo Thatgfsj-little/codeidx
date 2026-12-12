@@ -41,6 +41,8 @@ pub enum Lang {
     Php,
     /// HTML（tree-sitter-html；无 LSP，仅符号级索引）。
     Html,
+    /// GDScript（tree-sitter-gdscript；无 LSP，仅静态语法索引）。
+    GdScript,
 }
 
 /// 符号类别。
@@ -68,6 +70,10 @@ pub enum SymbolKind {
     Type,
     /// 模块。
     Module,
+    /// 字段或属性。
+    Field,
+    /// 信号声明。
+    Signal,
     /// 其余无法归类的定义。
     Other,
 }
