@@ -256,10 +256,8 @@ fn rust_binding_node<'tree>(token: Node<'tree>, text: &str) -> Option<Node<'tree
         if node.kind() == "block" {
             let mut prev = child.prev_named_sibling();
             while let Some(binding) = prev {
-                if binding.kind() == "let_declaration" {
-                    if binds(binding, name, text) {
-                        return Some(binding);
-                    }
+                if binding.kind() == "let_declaration" && binds(binding, name, text) {
+                    return Some(binding);
                 }
                 prev = binding.prev_named_sibling();
             }

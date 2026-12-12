@@ -81,10 +81,12 @@ impl<'a> Scopes<'a> {
                         }
                     }
                 }
-                "for_statement" if bare => {
-                    if text.get(scope.child_by_field_name("left")?.byte_range()) == Some(name) {
-                        return None;
-                    }
+                "for_statement"
+                    if bare
+                        && text.get(scope.child_by_field_name("left")?.byte_range())
+                            == Some(name) =>
+                {
+                    return None;
                 }
                 _ => {}
             }
