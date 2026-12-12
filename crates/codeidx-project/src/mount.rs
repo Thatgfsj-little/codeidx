@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(feature = "vector")]
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ use codeidx_store::{Embedder, FastembedEmbedder};
 /// 阶段只前进，读者看到的是某一瞬间的近似快照，不保证跨字段一致。
 #[derive(Debug, Default)]
 pub struct MountProgress {
+    cancelled: AtomicBool,
     phase: AtomicU8,
     files_total: AtomicU64,
     files_parsed: AtomicU64,
@@ -49,6 +50,17 @@ const PHASES: [&str; 6] = [
 ];
 
 impl MountProgress {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<(), ToolError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(ToolError::new("mount was cancelled by unmount_project"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_phase(&self, phase: usize) {
         self.phase
             .store(phase.min(PHASES.len() - 1) as u8, Ordering::Relaxed);
@@ -167,6 +179,7 @@ pub(crate) fn build_context(
     enable_vector: bool,
     progress: &MountProgress,
 ) -> Result<BuiltContext, ToolError> {
+    progress.check_cancelled()?;
     progress.set_phase(PHASE_VECTOR_INIT);
     #[cfg(feature = "vector")]
     let (vector_requested, embedder, mut degraded_reason) = resolve_vector(enable_vector);
@@ -180,6 +193,7 @@ pub(crate) fn build_context(
         },
     );
     let rss_before = vm_rss_kb();
+    progress.check_cancelled()?;
     progress.set_phase(PHASE_SCANNING);
     let outcome = walker::collect_with_counts(root);
     let sources = outcome.files;
@@ -189,14 +203,16 @@ pub(crate) fn build_context(
     progress.set_phase(PHASE_PARSING);
     // 并行阶段：纯 CPU / IO 工作（读文件 + blake3 + tree-sitter）；
     // 跳过原因保留到计数收敛（binary / oversize）。
-    let loaded: Vec<Result<walker::LoadedFile, walker::LoadSkip>> = sources
+    let loaded = sources
         .par_iter()
         .map(|source| {
+            progress.check_cancelled()?;
             let loaded = walker::load_file(source);
             progress.files_parsed.fetch_add(1, Ordering::Relaxed);
-            loaded
+            Ok(loaded)
         })
-        .collect();
+        .collect::<Result<Vec<_>, ToolError>>()?;
+    progress.check_cancelled()?;
     progress.set_phase(PHASE_INDEXING);
 
     let store = Store::new(vector_requested)?;
@@ -216,6 +232,7 @@ pub(crate) fn build_context(
     let mut skipped_oversize = outcome.skipped_oversize;
     let mut skipped_other = 0usize;
     for lf in loaded {
+        progress.check_cancelled()?;
         progress.files_indexed.fetch_add(1, Ordering::Relaxed);
         let lf = match lf {
             Ok(lf) => lf,

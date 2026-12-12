@@ -1,51 +1,38 @@
-//! 后台挂载任务表：把一次 mount 拆成"启动 → 有界等待 → 进行中状态"。
-//!
-//! 动机（真实使用者反馈）：大仓库挂载耗时数分钟，Flash 级模型只会等到
-//! MCP 工具调用超时报错，然后发现"任务其实做完了"。这里让 mount_project
-//! 在后台线程里跑，前端最多等一个预算：预算内完成就返回完整报告（与同步
-//! 行为一致，不破坏现有客户端），超预算就返回进行中状态和实时进度，模型
-//! 再次调用同一路径即可继续等待，绝不重复启动任务。
-//!
-//! 并发纪律：任务表用 DashMap，分片锁只在查表瞬间持有，等待结果时不持锁。
-//! 构建线程只写进度原子量与结果通道，不碰 ProjectManager 的挂载表；上线
-//! 动作回到调用线程完成，因此后台线程永不持有 projects 写锁。
+//! 后台任务按规范路径去重。每次启动返回绑定这一代的句柄，等待不再按路径查找。
+//! 锁序：任务表 → 单个任务状态 → 挂载表。构建、等待及旧上下文析构均不持表锁。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use codeidx_protocol::ToolError;
-use dashmap::DashMap;
+use codeidx_protocol::{tools::MountReport, ToolError};
 
-use crate::manager::PreparedMount;
+use crate::manager::{MountOutcome, PreparedMount, ProjectManager};
 use crate::mount::MountProgress;
 
-/// 单个后台挂载任务。
-struct MountJob {
-    started: Instant,
-    progress: Arc<MountProgress>,
-    /// 构建结果只送达一次；Mutex 保证同一任务的多个等待者串行取值。
-    result_rx: Mutex<Receiver<Result<PreparedMount, ToolError>>>,
-    /// unmount 在挂载进行中到达：置位后结果作废、不上线。
-    cancelled: AtomicBool,
-}
-
-/// 后台挂载任务表（ProjectManager 持有）。
 #[derive(Default)]
-pub(crate) struct MountJobs {
-    jobs: DashMap<PathBuf, Arc<MountJob>>,
+pub(crate) struct MountJobs(Mutex<HashMap<PathBuf, Arc<Job>>>);
+
+struct Job {
+    root: PathBuf,
+    started: Instant,
+    progress: MountProgress,
+    state: Mutex<State>,
+    changed: Condvar,
 }
 
-/// 一次 mount_project 的轮询结果。
-pub(crate) enum MountPoll {
-    /// 构建完成：交给调用方登记进挂载表并回报完整 MountReport。
+enum State {
+    Running,
     Ready(Box<PreparedMount>),
-    /// 构建失败或被 unmount 作废：错误上抛。
-    Failed(ToolError),
-    /// 仍在进行中：返回当前进度快照。
-    Pending(MountingInfo),
+    // 已领取的结果只保留轻量报告，供同代其它等待者复用。
+    Done(Result<Box<MountReport>, ToolError>),
+}
+
+/// 一次挂载的等待句柄。丢弃句柄不取消任务，只有 unmount 才显式取消。
+pub struct MountTicket<'a> {
+    manager: &'a ProjectManager,
+    job: Arc<Job>,
 }
 
 /// 进行中挂载的进度快照。
@@ -55,9 +42,9 @@ pub struct MountingInfo {
     pub path: String,
     /// 自任务启动以来的耗时（毫秒）。
     pub elapsed_ms: u64,
-    /// 当前阶段：scanning / parsing / indexing / provenance / finishing。
+    /// 当前阶段：vector-init / scanning / parsing / indexing / provenance / finishing。
     pub phase: &'static str,
-    /// walker 收集到的待索引文件总数（scanning 完成后才非 0）。
+    /// walker 收集到的待索引文件总数。
     pub files_total: u64,
     /// 已解析完成的文件数。
     pub files_parsed: u64,
@@ -67,114 +54,164 @@ pub struct MountingInfo {
     pub estimated_remaining_ms: Option<u64>,
 }
 
-impl MountJobs {
-    /// 启动或接续该路径的挂载任务，最多等待 `budget`。
-    ///
-    /// 该路径无任务则新建；已有任务则直接等待同一个任务，不重复构建，
-    /// 因此模型在超时后重试是安全且幂等的。
-    pub(crate) fn start_or_wait<F>(&self, root: &Path, budget: Duration, spawn: F) -> MountPoll
-    where
-        F: FnOnce(Arc<MountProgress>) -> Receiver<Result<PreparedMount, ToolError>>,
-    {
-        let job = {
-            let entry = self.jobs.entry(root.to_path_buf()).or_insert_with(|| {
-                let progress = Arc::new(MountProgress::default());
-                let result_rx = Mutex::new(spawn(Arc::clone(&progress)));
-                Arc::new(MountJob {
-                    started: Instant::now(),
-                    progress,
-                    result_rx,
-                    cancelled: AtomicBool::new(false),
-                })
+impl Job {
+    fn snapshot(&self) -> MountingInfo {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        let files_total = self.progress.files_total();
+        let files_indexed = self.progress.files_indexed();
+        let estimated_remaining_ms =
+            (files_indexed > 0 && files_total > files_indexed).then(|| {
+                let per_file = elapsed_ms as f64 / files_indexed as f64;
+                (per_file * (files_total - files_indexed) as f64).round() as u64
             });
-            Arc::clone(entry.value())
-        };
-
-        // 等待期间不持有任何表锁：其他工具（list / unmount）可照常访问。
-        let outcome = {
-            let rx = job.result_rx.lock().expect("mount result receiver lock");
-            rx.recv_timeout(budget)
-        };
-        match outcome {
-            Ok(result) => {
-                self.jobs.remove(root);
-                if job.cancelled.load(Ordering::SeqCst) {
-                    return MountPoll::Failed(ToolError::new(
-                        "mount was cancelled by unmount_project while it was still running",
-                    ));
-                }
-                match result {
-                    Ok(report) => MountPoll::Ready(Box::new(report)),
-                    Err(err) => MountPoll::Failed(err),
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => MountPoll::Pending(snapshot(root, &job)),
-            // 构建线程 panic：通道断开且无值。
-            Err(RecvTimeoutError::Disconnected) => {
-                self.jobs.remove(root);
-                MountPoll::Failed(ToolError::new(
-                    "mount worker exited without a result; see stderr for the panic",
-                ))
-            }
+        MountingInfo {
+            path: self.root.to_string_lossy().into_owned(),
+            elapsed_ms,
+            phase: self.progress.phase(),
+            files_total,
+            files_parsed: self.progress.files_parsed(),
+            files_indexed,
+            estimated_remaining_ms,
         }
     }
 
-    /// 进行中挂载的单行进度描述（查询工具的"仍在挂载"提示复用）。
+    fn complete(&self, built: Result<PreparedMount, ToolError>) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, State::Running) {
+            *state = match built {
+                Ok(prepared) => State::Ready(Box::new(prepared)),
+                Err(err) => State::Done(Err(err)),
+            };
+            self.changed.notify_all();
+        }
+        // 如果已取消，built 在释放状态锁后丢弃，构建线程永不接触任务表。
+    }
+}
+
+impl MountJobs {
+    pub(crate) fn start<'a>(
+        &self,
+        manager: &'a ProjectManager,
+        root: PathBuf,
+        build: impl FnOnce(PathBuf, &MountProgress) -> Result<PreparedMount, ToolError> + Send + 'static,
+    ) -> MountTicket<'a> {
+        let mut jobs = self.0.lock().unwrap();
+        if let Some(job) = jobs.get(&root) {
+            return MountTicket {
+                manager,
+                job: Arc::clone(job),
+            };
+        }
+        let job = Arc::new(Job {
+            root: root.clone(),
+            started: Instant::now(),
+            progress: MountProgress::default(),
+            state: Mutex::new(State::Running),
+            changed: Condvar::new(),
+        });
+        jobs.insert(root.clone(), Arc::clone(&job));
+        drop(jobs);
+        let worker = Arc::clone(&job);
+        let spawned = std::thread::Builder::new()
+            .name("codeidx-mount".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build(root, &worker.progress)
+                }))
+                .unwrap_or_else(|_| Err(ToolError::new("mount worker panicked; see stderr")));
+                worker.complete(result);
+            });
+        if let Err(err) = spawned {
+            job.complete(Err(ToolError::new(format!(
+                "cannot start mount worker: {err}"
+            ))));
+        }
+        MountTicket { manager, job }
+    }
+
     pub(crate) fn progress_line(&self, root: &Path) -> Option<String> {
-        let job = self.jobs.get(root)?;
-        let info = snapshot(root, job.value());
+        let info = self.0.lock().unwrap().get(root)?.snapshot();
         Some(format!(
             "{}, {}/{} files indexed, {} ms elapsed",
             info.phase, info.files_indexed, info.files_total, info.elapsed_ms
         ))
     }
 
-    /// 全部进行中任务的进度快照（list_mounted_projects 使用），按路径排序。
     pub(crate) fn in_progress(&self) -> Vec<MountingInfo> {
-        let mut out: Vec<MountingInfo> = self
-            .jobs
-            .iter()
-            .map(|entry| snapshot(entry.key(), entry.value()))
+        let mut out: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .map(|job| job.snapshot())
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
         out
     }
 
-    /// 标记进行中的挂载作废（unmount 调用）；返回是否确有任务被取消。
-    ///
-    /// 不中断已在跑的构建（rayon 任务不可抢占），但结果不会上线，
-    /// 等待者收到明确的"已被 unmount 取消"错误。
-    pub(crate) fn cancel(&self, root: &Path) -> bool {
-        match self.jobs.get(root) {
-            Some(job) => {
-                job.cancelled.store(true, Ordering::SeqCst);
-                true
-            }
-            None => false,
-        }
+    /// 摘除当前代与已上线项目必须在同一临界区内；不能卸掉后来的重挂。
+    pub(crate) fn cancel_and_then<T>(&self, root: &Path, remove: impl FnOnce() -> T) -> (bool, T) {
+        let mut jobs = self.0.lock().unwrap();
+        let abandoned = jobs.remove(root).map(|job| {
+            job.progress.cancel();
+            let mut state = job.state.lock().unwrap();
+            let old = std::mem::replace(
+                &mut *state,
+                State::Done(Err(ToolError::new(
+                    "mount was cancelled by unmount_project",
+                ))),
+            );
+            job.changed.notify_all();
+            old
+        });
+        let removed = remove();
+        drop(jobs);
+        // 未领取的结果可能持有 watcher 和整库，在表锁之外释放。
+        (abandoned.is_some(), removed)
     }
 }
 
-/// 读取任务进度，外推 ETA。
-fn snapshot(root: &Path, job: &Arc<MountJob>) -> MountingInfo {
-    let progress = &job.progress;
-    let elapsed_ms = job.started.elapsed().as_millis() as u64;
-    let files_total = progress.files_total();
-    let files_indexed = progress.files_indexed();
-    // 入库阶段才有稳定速率；扫描/解析阶段样本不足，不给误导性 ETA。
-    let estimated_remaining_ms = if files_indexed > 0 && files_total > files_indexed {
-        let per_file = elapsed_ms as f64 / files_indexed as f64;
-        Some((per_file * (files_total - files_indexed) as f64).round() as u64)
-    } else {
-        None
-    };
-    MountingInfo {
-        path: root.to_string_lossy().into_owned(),
-        elapsed_ms,
-        phase: progress.phase(),
-        files_total,
-        files_parsed: progress.files_parsed(),
-        files_indexed,
-        estimated_remaining_ms,
+impl MountTicket<'_> {
+    /// 最多等待 budget；成功只发布一次，取消后即使同一路径重挂也不会转投新任务。
+    pub fn wait(self, budget: Duration) -> Result<MountOutcome, ToolError> {
+        let job = self.job;
+        let state = job.state.lock().unwrap();
+        let (state, _) = job
+            .changed
+            .wait_timeout_while(state, budget, |s| matches!(s, State::Running))
+            .unwrap();
+        if matches!(*state, State::Running) {
+            return Ok(MountOutcome::Mounting(job.snapshot()));
+        }
+        drop(state);
+        let mut jobs = self.manager.jobs.0.lock().unwrap();
+        let mut state = job.state.lock().unwrap();
+        let mut replaced = None;
+        if jobs
+            .get(&job.root)
+            .is_some_and(|current| Arc::ptr_eq(current, &job))
+        {
+            jobs.remove(&job.root);
+            if matches!(*state, State::Ready(_)) {
+                let State::Ready(prepared) = std::mem::replace(&mut *state, State::Running) else {
+                    unreachable!()
+                };
+                let (report, old) = self.manager.publish(*prepared);
+                replaced = old;
+                *state = State::Done(Ok(Box::new(report)));
+            }
+        }
+        let State::Done(result) = &*state else {
+            unreachable!("completed or cancelled job")
+        };
+        let result = result.clone().map(MountOutcome::Mounted);
+        drop(state);
+        drop(jobs);
+        drop(replaced);
+        result
     }
 }
+
+#[cfg(test)]
+#[path = "mount_jobs_tests.rs"]
+mod tests;

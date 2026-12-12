@@ -31,4 +31,4 @@ mod tests;
 
 pub use manager::{FileRecord, MountOutcome, ProjectContext, ProjectManager};
 pub use mount::MountProgress;
-pub use mount_jobs::MountingInfo;
+pub use mount_jobs::{MountTicket, MountingInfo};
