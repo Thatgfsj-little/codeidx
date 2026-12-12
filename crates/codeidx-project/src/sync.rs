@@ -1,8 +1,8 @@
 //! sync 引擎：三分类（added / removed / modified）增量重建。
 //!
-//! 快筛规则：mtime（秒）或 size 任一变化 → 变更候选；候选读文件做
-//! blake3 复核，内容哈希确实变化才算 modified（仅 touch / mtime 精度
-//! 抖动不计），随后单文件事务 replace_file 并同步 parsed / files 表。
+//! 手动同步读取并哈希所有已索引源文件；自动同步仍由 mtime/size 与文件事件
+//! 选择候选。内容哈希变化才解析和提取，随后单文件事务 replace_file 并同步
+//! parsed / files 表。
 //!
 //! 产物语义硬化：部分失败真实列出——读取失败 / 二进制 / 超限 / 入库
 //! 失败的文件计入 failed 并列出（failed_files 上限 20，超出置
@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
-use crate::manager::ProjectContext;
+use crate::manager::{FileRecord, ProjectContext};
 use crate::walker::{self, SourceFile};
 use codeidx_protocol::tools::SyncReport;
 
@@ -30,9 +30,26 @@ fn push_failed(list: &mut Vec<String>, truncated: &mut bool, rel: String) {
     }
 }
 
+enum FileUpdate {
+    Failed,
+    Metadata,
+    Parsed(walker::LoadedFile),
+}
+
+/// 在同一个 worker 内完成读取、哈希比较和按需解析。完全未变的文件不占用结果槽位。
+fn check_file(sf: &SourceFile, old: Option<&FileRecord>) -> Option<FileUpdate> {
+    let Ok(source) = walker::read_and_hash_file(sf) else {
+        return Some(FileUpdate::Failed);
+    };
+    if let Some(rec) = old.filter(|rec| rec.hash == source.hash.to_hex().as_str()) {
+        return (rec.mtime != sf.mtime || rec.size != sf.size).then_some(FileUpdate::Metadata);
+    }
+    Some(FileUpdate::Parsed(source.parse()))
+}
+
 /// 对已挂载上下文执行一次增量同步（手动 sync_project）。
 ///
-/// 手动同步逐文件复核哈希：Git 清单不覆盖无仓库、未跟踪文件，且 Git 自己也有 stat 快筛。
+/// 手动同步逐文件复核哈希。Git 清单不覆盖无仓库、未跟踪文件，且 Git 自己也有 stat 快筛。
 pub(crate) fn reconcile(
     ctx: &mut ProjectContext,
     present: Vec<SourceFile>,
@@ -98,27 +115,23 @@ pub(crate) fn reconcile_changes(
         removed_n += 1;
     }
 
-    // ---- 新增 + 变更候选：rayon 并行加载（读 → blake3 → 解析一把梭）----
-    /// 单文件加载结果：成功携带解析产物，失败携带跳过原因。
-    type LoadOutcome<'a> =
-        Result<(&'a SourceFile, walker::LoadedFile), (&'a SourceFile, walker::LoadSkip)>;
-    let to_load: Vec<&SourceFile> = added.iter().chain(candidates.iter()).copied().collect();
-    let loaded: Vec<LoadOutcome<'_>> = to_load
-        .par_iter()
-        .map(|sf| {
-            walker::load_file(sf)
-                .map(|lf| (*sf, lf))
-                .map_err(|e| (*sf, e))
-        })
+    let files_read = (added.len() + candidates.len()) as u64;
+    let files = &ctx.files;
+    let updates: Vec<_> = added
+        .into_par_iter()
+        .chain(candidates)
+        .filter_map(|sf| check_file(sf, files.get(&sf.rel_path)).map(|update| (sf, update)))
         .collect();
 
+    // 完全未变的文件也已完成哈希，只有读取和校验失败的文件需要扣除。
+    let mut files_hashed = files_read;
+    let mut files_parsed = 0u64;
     let mut added_n = 0u64;
     let mut modified_n = 0u64;
-    for item in loaded {
-        let (sf, lf) = match item {
-            Ok(pair) => pair,
-            Err((sf, _skip)) => {
-                // 读取失败已在 load_file 内警告；保留旧记录，失败真实列出。
+    for (sf, update) in updates {
+        let lf = match update {
+            FileUpdate::Failed => {
+                files_hashed -= 1;
                 failed += 1;
                 push_failed(
                     &mut failed_files,
@@ -127,15 +140,17 @@ pub(crate) fn reconcile_changes(
                 );
                 continue;
             }
-        };
-        let is_new = !ctx.files.contains_key(&sf.rel_path);
-        // blake3 复核：mtime/size 变但内容未变（touch）→ 只刷新记录，不重入库。
-        if let Some(rec) = ctx.files.get(&sf.rel_path) {
-            if rec.hash == lf.record.hash {
-                ctx.files.insert(sf.rel_path.clone(), lf.record);
+            FileUpdate::Metadata => {
+                // 仅 touch 时保留解析缓存和索引，刷新自动同步的快筛元数据。
+                if let Some(rec) = ctx.files.get_mut(&sf.rel_path) {
+                    rec.mtime = sf.mtime;
+                    rec.size = sf.size;
+                }
                 continue;
             }
-        }
+            FileUpdate::Parsed(lf) => lf,
+        };
+        files_parsed += 1;
         if let Err(err) = ctx.store.replace_file_with_calls(&lf.parsed, &lf.calls) {
             tracing::warn!(
                 rel = %sf.rel_path,
@@ -150,13 +165,12 @@ pub(crate) fn reconcile_changes(
             );
             continue;
         }
-        ctx.files.insert(sf.rel_path.clone(), lf.record);
-        ctx.parsed.insert(sf.rel_path.clone(), lf.parsed);
-        if is_new {
-            added_n += 1;
-        } else {
+        if ctx.files.insert(sf.rel_path.clone(), lf.record).is_some() {
             modified_n += 1;
+        } else {
+            added_n += 1;
         }
+        ctx.parsed.insert(sf.rel_path.clone(), lf.parsed);
     }
 
     ctx.callflow_skipped += failed as usize;
@@ -168,6 +182,10 @@ pub(crate) fn reconcile_changes(
         removed: removed_n,
         files: ctx.files.len() as u64,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        files_read,
+        files_hashed,
+        files_parsed,
+        files_written: added_n + modified_n,
         failed,
         failed_files,
         failed_files_truncated: failed_truncated,
@@ -177,7 +195,6 @@ pub(crate) fn reconcile_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manager::FileRecord;
     use codeidx_ast::Lang;
     use codeidx_store::Store;
     use std::fs;
@@ -220,6 +237,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn read_failure_after_scan_keeps_cached_file_and_call_sites() {
+        let root = temp_dir("read-failure");
+        let path = root.join("a.rs");
+        fs::write(&path, "fn run() { before(); }").unwrap();
+        let mut ctx = make_ctx();
+        let present = walker::collect(&root);
+        let first = reconcile(&mut ctx, present.clone(), Instant::now());
+        assert_eq!(first.added, 1);
+        let record = ctx.files["a.rs"].clone();
+        let parsed = ctx.parsed["a.rs"].clone();
+        let fingerprint = ctx.provenance.content_fingerprint.clone();
+        let sites = ctx.store.call_graph().unwrap().sites;
+        assert!(sites.iter().any(|site| site.name == "before"));
+
+        // 扫描后、读取前文件消失：不是本轮已确认的删除，必须保留上次快照。
+        fs::remove_file(&path).unwrap();
+        let report = reconcile(&mut ctx, present, Instant::now());
+        assert_eq!((report.files_read, report.files_hashed), (1, 0));
+        assert_eq!((report.files_parsed, report.files_written), (0, 0));
+        assert_eq!((report.failed, report.removed, report.files), (1, 0, 1));
+        assert_eq!(report.failed_files, ["a.rs"]);
+        assert_eq!(ctx.files["a.rs"], record);
+        assert_eq!(ctx.parsed["a.rs"], parsed);
+        assert_eq!(ctx.provenance.content_fingerprint, fingerprint);
+        assert_eq!(ctx.store.call_graph().unwrap().sites, sites);
+        assert!(ctx.store.read_symbol("a.rs", "run").unwrap().is_some());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn auto_sync_rechecks_events_and_refreshes_touch_metadata_without_parsing() {
+        let root = temp_dir("watcher");
+        fs::write(root.join("a.rs"), "fn run() { first(); }").unwrap();
+        fs::write(root.join("b.rs"), "fn other() {}").unwrap();
+        let mut ctx = make_ctx();
+        let mut present = walker::collect(&root);
+        let first = reconcile(&mut ctx, present.clone(), Instant::now());
+        assert_eq!(first.added, 2);
+
+        // 只改动 a 的快筛时间，b 没收到事件且元数据不变：只复核 a。
+        present[0].mtime += 1;
+        let auto = |ctx: &mut ProjectContext, event: bool| {
+            reconcile_changes(
+                ctx,
+                present.clone(),
+                Instant::now(),
+                |path| event && path == present[0].abs,
+                &Default::default(),
+            )
+        };
+        let touch = auto(&mut ctx, false);
+        assert_eq!((touch.files_read, touch.files_hashed), (1, 1));
+        assert_eq!((touch.files_parsed, touch.files_written), (0, 0));
+        assert_eq!(ctx.files["a.rs"].mtime, present[0].mtime);
+        assert_eq!(auto(&mut ctx, false).files_read, 0);
+
+        // 等长、同元数据的改写由事件点名复核，并更新调用点。
+        fs::write(root.join("a.rs"), "fn run() { later(); }").unwrap();
+        let change = auto(&mut ctx, true);
+        assert_eq!((change.files_read, change.files_hashed), (1, 1));
+        assert_eq!((change.files_parsed, change.files_written), (1, 1));
+        assert_eq!(change.modified, 1);
+        let sites = ctx.store.call_graph().unwrap().sites;
+        assert!(sites.iter().any(|site| site.name == "later"));
+        assert!(!sites.iter().any(|site| site.name == "first"));
+        fs::remove_dir_all(root).ok();
+    }
+
     /// 变更候选读取失败（含 NUL）→ failed=1、failed_files 列出、
     /// 旧记录保留。
     #[test]
@@ -246,6 +332,8 @@ mod tests {
         assert_eq!(report.modified, 0);
         assert_eq!(report.removed, 0);
         assert_eq!(report.failed, 1, "binary candidate counted");
+        assert_eq!((report.files_read, report.files_hashed), (1, 0));
+        assert_eq!((report.files_parsed, report.files_written), (0, 0));
         assert_eq!(report.failed_files, vec!["a.rs".to_string()]);
         assert!(!report.failed_files_truncated);
         // 旧记录保留（失败不清索引）。

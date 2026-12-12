@@ -163,7 +163,11 @@ scripts/
 - **`dirty_counts_known`**：`git status` 本身可能失败（例如 `.git/index` 损坏），此时 HEAD 仍读得到但脏状态读不到。这个字段为 `false` 时，`dirty_tracked`、`untracked` 的 `0` 和 `dirty` 的 `false` 一律表示**未知**，不表示工作区干净；原因见 `reason`。Git index 中存在 `assume-unchanged` / `skip-worktree` 标记，或无法读取这些标记时，也会标为未知，避免把 Git 隐藏的改动称作干净。compact 输出中：mount 溯源行与 list TSV 给出 `dirty_known=0` / `dirty_known` 列为 `0`；`compare_trees` 第二行和 `inspect_artifact` 候选行的 dirty 直接渲染为 `?`。
 - **内容指纹** `content_fingerprint`：先按相对路径排序，再把每个已索引文件的 `(相对路径, blake3)` 一起做一次 blake3。`fingerprint_scope` 恒为 `indexed_files`，walker 跳过的二进制、超过 512KB 的文件、不支持的语言和忽略的目录都不参与计算。`sync_project` 及自动同步之后会重新计算指纹和 git 状态，读到的不是挂载时的旧值。
 
-  刷新的覆盖范围有明确边界：自动同步靠文件系统事件与 mtime+size 快筛定位变更，**等长改写并把 mtime 还原成原值**时两个判据都不变，这类改动请手动调用 `sync_project`：手动同步会逐个复核哈希，而不是依赖可能忽略改动的 Git 状态清单。即使目录不是 Git 仓库，手动同步也会逐个复核已索引文件的哈希；`compare_trees` 比较的是索引快照，本身不重新读取磁盘。HEAD 变化（提交、切分支）不改动工作树，因此除工作树外还监听 git 的 gitdir / commondir / refs，linked worktree（`.git` 是文件）同样生效。
+  自动同步按文件系统事件和 mtime、大小选择复核对象，并监听 git 的 gitdir / commondir / refs 来刷新 HEAD，linked worktree（`.git` 是文件）同样生效。`compare_trees` 比较的是索引快照，本身不重新读取磁盘。如果担心漏掉**等长改写且 mtime 还原**的文件，请先手动调用 `sync_project`。
+
+  手动同步逐个读取索引范围内的源文件并复核 blake3，无需 Git。仅新增或内容变化的文件会解析、提取调用点并写入索引。只改 mtime 会刷新元数据。扫描后读取失败时，保留该文件的旧索引，`failed` 计入失败总数，`failed_files` 最多列出 20 条路径。
+
+  `sync_project` 的 compact 和 JSON 回执都提供四个文件计数。`files_read` 统计尝试读取的文件（含失败），`files_hashed` 统计通过二进制和大小检查并完成哈希的文件，`files_parsed` 统计执行解析和调用提取的文件，`files_written` 统计成功写入的新增和修改文件，删除单列 `removed`。例如，6 个源文件均未变化时，回执包含 `files_read=6 files_hashed=6 files_parsed=0 files_written=0`。若只改动 1 个文件且同步成功，后两项均为 1。
 
 | 结论 | 能证明 | 不能证明 |
 |---|---|---|

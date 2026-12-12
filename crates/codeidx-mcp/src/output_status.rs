@@ -155,12 +155,17 @@ pub(crate) fn projects(report: &ProjectsReport) -> String {
 pub(crate) fn sync(report: &SyncReport) -> String {
     let mut out = format!(
         "# sync_project added={} modified={} removed={} files={} elapsed_ms={} \
+         files_read={} files_hashed={} files_parsed={} files_written={} \
          failed={} failed_files={} failed_files_truncated={}\n",
         report.added,
         report.modified,
         report.removed,
         report.files,
         report.elapsed_ms,
+        report.files_read,
+        report.files_hashed,
+        report.files_parsed,
+        report.files_written,
         report.failed,
         report.failed_files.len(),
         u8::from(report.failed_files_truncated),
@@ -202,12 +207,17 @@ mod tests {
             removed: 3,
             files: 4,
             elapsed_ms: 5,
+            files_read: 24,
+            files_hashed: 7,
+            files_parsed: 6,
+            files_written: 3,
             failed: 21,
             failed_files: (0..20).map(|i| format!("dir\\src\t{i}\r\n.rs")).collect(),
             failed_files_truncated: true,
         };
         let result = sync(&report);
         let lines: Vec<_> = result.lines().collect();
+        assert!(lines[0].contains("files_read=24 files_hashed=7 files_parsed=6 files_written=3"));
         assert!(lines[0].ends_with("failed=21 failed_files=20 failed_files_truncated=1"));
         assert_eq!(lines.len(), 21);
         assert_eq!(lines[1], r"dir\\src\t0\r\n.rs");

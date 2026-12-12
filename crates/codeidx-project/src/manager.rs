@@ -323,7 +323,7 @@ impl ProjectManager {
         infos
     }
 
-    /// 增量同步：mtime+size 快筛 → 变更候选 blake3 复核 → 单文件事务重建。
+    /// 手动同步：逐文件 blake3 复核 → 仅解析新增或内容变化的文件 → 单文件事务重建。
     /// 未挂载报错同 with_project。
     pub fn sync(&self, path: &Path) -> Result<SyncReport, ToolError> {
         let started = Instant::now();

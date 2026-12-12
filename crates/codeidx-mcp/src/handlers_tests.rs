@@ -75,6 +75,10 @@ fn mount_returns_real_stats_json() {
     assert_eq!(sync_value["modified"], 0);
     assert_eq!(sync_value["removed"], 0);
     assert_eq!(sync_value["files"], 6);
+    assert_eq!(sync_value["files_read"], 6);
+    assert_eq!(sync_value["files_hashed"], 6);
+    assert_eq!(sync_value["files_parsed"], 0);
+    assert_eq!(sync_value["files_written"], 0);
 
     let un_value = json_of(unmount_project(&json!({"format": "json", "path": root})));
     assert_eq!(un_value["unmounted"], true);

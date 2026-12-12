@@ -3,10 +3,8 @@
 //! mount / sync 共用本模块：
 //! - `collect` 遍历项目根，产出待索引源文件清单（携带 mtime/size 快筛
 //!   元数据）与两类跳过计数（unsupported / oversize）；
-//! - `load_file` 读取单个文件，完成 NUL / 大小防线检查、blake3 哈希与
-//!   tree-sitter 解析，产出 `ParsedFile` + `FileRecord` 供入库；跳过
-//!   原因以 `LoadSkip` 变体区分（产物语义硬化：binary 计数与
-//!   SyncReport.failed_files 都依赖该区分）。
+//! - `read_and_hash_file` 读取源字节、检查 NUL / 大小并计算 blake3；
+//!   挂载通过 `load_file` 直接解析，同步仅对新增或哈希变化的文件解析。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,6 +49,30 @@ pub(crate) struct SourceFile {
     pub lang: Lang,
 }
 
+/// 哈希与解析共用同一份原始字节，避免二次读取期间内容变化。
+pub(crate) struct HashedFile<'a> {
+    source: &'a SourceFile,
+    bytes: Vec<u8>,
+    pub hash: blake3::Hash,
+}
+
+impl HashedFile<'_> {
+    pub(crate) fn parse(self) -> LoadedFile {
+        let sf = self.source;
+        let text = String::from_utf8_lossy(&self.bytes);
+        let (parsed, calls) = parse_file_with_calls(sf.lang, &sf.rel_path, &text);
+        LoadedFile {
+            parsed,
+            calls,
+            record: FileRecord {
+                mtime: sf.mtime,
+                size: sf.size,
+                hash: self.hash.to_hex().to_string(),
+            },
+        }
+    }
+}
+
 /// 单文件加载产物：解析结果 + 索引记录。
 #[derive(Debug)]
 pub(crate) struct LoadedFile {
@@ -66,7 +88,7 @@ pub(crate) enum LoadSkip {
     Binary,
     /// 超过 512KB 防线（collect 后文件增长的竞态复核）。
     Oversize,
-    /// 读取失败（权限 / 消失等）；详情已在 load_file 内 stderr 告警，
+    /// 读取失败（权限 / 消失等）；详情已在 read_and_hash_file 内 stderr 告警，
     /// 不属 walker 三类跳过计数。
     Read,
 }
@@ -189,11 +211,11 @@ fn rel_path_of(root: &Path, abs: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// 读取并解析单个源文件：内容 blake3 哈希 + tree-sitter 解析。
+/// 读取并哈希单个源文件，不解析；用于先比较内容、仅在确有变化时运行 AST 提取。
 ///
 /// 读失败（LoadSkip::Read）/ 含 NUL（LoadSkip::Binary）/ 超 512KB
 /// （LoadSkip::Oversize）由调用方按语义计数或列名；绝不 panic。
-pub(crate) fn load_file(sf: &SourceFile) -> Result<LoadedFile, LoadSkip> {
+pub(crate) fn read_and_hash_file(sf: &SourceFile) -> Result<HashedFile<'_>, LoadSkip> {
     let bytes = match fs::read(&sf.abs) {
         Ok(b) => b,
         Err(err) => {
@@ -209,19 +231,16 @@ pub(crate) fn load_file(sf: &SourceFile) -> Result<LoadedFile, LoadSkip> {
         tracing::debug!(rel = %sf.rel_path, "file exceeds 512KB guard; skipping");
         return Err(LoadSkip::Oversize);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    let (parsed, calls) = parse_file_with_calls(sf.lang, &sf.rel_path, &text);
-    let record = FileRecord {
-        mtime: sf.mtime,
-        size: sf.size,
-        hash,
-    };
-    Ok(LoadedFile {
-        parsed,
-        calls,
-        record,
+    Ok(HashedFile {
+        source: sf,
+        hash: blake3::hash(&bytes),
+        bytes,
     })
+}
+
+/// 挂载总是解析所有通过检查的源文件。
+pub(crate) fn load_file(sf: &SourceFile) -> Result<LoadedFile, LoadSkip> {
+    Ok(read_and_hash_file(sf)?.parse())
 }
 
 #[cfg(test)]

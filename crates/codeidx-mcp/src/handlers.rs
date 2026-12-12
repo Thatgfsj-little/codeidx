@@ -134,7 +134,7 @@ pub fn list_mounted_projects(args: &Value) -> Result<ToolPayload, ToolError> {
     Ok(format.render(&report, || output_status::projects(&report)))
 }
 
-/// sync_project：mtime/size 快筛 + blake3 复核的增量重建。
+/// sync_project：逐文件复核 blake3，仅对新增或内容变化的文件重建索引。
 pub fn sync_project(args: &Value) -> Result<ToolPayload, ToolError> {
     let format = OutputFormat::parse(args)?;
     let params: PathParams = parse_args(args)?;
