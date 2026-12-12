@@ -4,9 +4,9 @@
 
 从 v0.2.2 起由 CI 自动发布：
 
-1. 把 `Cargo.toml` 的 workspace 版本、`npm/launcher/package.json` 的 `version` 与其 `optionalDependencies` 里各平台子包的版本改成同一个新版本，合并到 `main`。
+1. 把 `Cargo.toml` 的 workspace 版本、`npm/launcher/package.json` 的 `version` 与其 `optionalDependencies` 里各平台子包的版本改成同一个新版本。运行 `cargo metadata --format-version 1` 更新 `Cargo.lock`，检查仅工作区包版本变化，一并合入 `main`。
 2. 在 `main` 上打标签并推送：`git tag vX.Y.Z && git push little vX.Y.Z`。
-3. `Build npm release artifacts` 工作流在三个平台上构建、冒烟、打包；三平台全部通过后，`publish` job 才会运行。它先校验标签与 launcher 版本一致、五个 tarball 都在，然后**先发平台子包、最后发 launcher**。已发布过的版本会跳过，所以失败后可以直接重跑。
+3. `Build npm release artifacts` 工作流在三个平台上构建、冒烟、打包；三平台全部通过后，`publish` job 才会运行。它先校验标签与 launcher 版本一致、四个 tarball（一个启动器、三个平台包）都在，然后**先发平台子包、最后发 launcher**。已发布过的版本会跳过，所以失败后可以直接重跑。
 
 手动触发（workflow_dispatch）只构建、不发布，可用来在打标签前预演。
 

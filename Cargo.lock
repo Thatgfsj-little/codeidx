@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-ast"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "serde",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-lsp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "codeidx-ast",
  "dashmap",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-mcp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "codeidx-ast",
  "codeidx-lsp",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-project"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "blake3",
  "codeidx-ast",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-store"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "codeidx-ast",
  "codeidx-protocol",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "codeidx-tui"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "codeidx-ast",
  "codeidx-lsp",

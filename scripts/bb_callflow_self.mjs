@@ -26,18 +26,19 @@ try {
   expect(bad.length >= 2, 'the two Result::ok calls are visible');
   expect(bad.every(n => n.location.file === lspBridge && !n.confidence),
     'Result methods must not point to Outgoing::ok: ' + JSON.stringify(bad));
-  const real = await trace('dispatch_request', rpcServer);
+  const dispatcher = 'handle_line';
+  const real = await trace(dispatcher, rpcServer);
   expect(real.some(n => n.location.file === rpcServer && n.location.symbol === 'handle_tools_call'),
     'normal direct call still resolves');
   expect(!real.some(n => n.location.symbol === 'request' && n.callback), 'a request variable is not a callback');
   const callers = await trace('ok', rpcTypes, 'up');
   expect(!callers.some(n => n.location.file === lspBridge && n.location.symbol === 'from_env'), 'no invented reverse edge');
   if (process.argv.includes('--lsp')) {
-    const resolved = await trace('dispatch_request', rpcServer, 'down', true);
+    const resolved = await trace(dispatcher, rpcServer, 'down', true);
     expectEq(resolved.filter(n => n.location.file === rpcTypes && n.location.symbol === 'ok' && n.confidence === 'lsp').length,
       3, 'LSP confirms all three qualified cross-crate calls');
     const reverse = await trace('ok', rpcTypes, 'up', true);
-    expect(reverse.some(n => n.location.file === rpcServer && n.location.symbol === 'dispatch_request'), 'real cross-crate reverse edge');
+    expect(reverse.some(n => n.location.file === rpcServer && n.location.symbol === dispatcher), 'real cross-crate reverse edge');
     expect(!reverse.some(n => n.location.file === lspBridge && n.location.symbol === 'from_env'), 'no invented semantic reverse edge');
   }
   expectEq(c.stdoutPollution.length, 0, 'stdio');

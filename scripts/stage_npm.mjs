@@ -27,7 +27,7 @@ copyFileSync(join(root, 'LICENSE'), join(native, 'LICENSE'));
 writeFileSync(join(native, 'README.md'), [
   '# Codeidx native binaries', '',
   'Install the [codeidx launcher](https://www.npmjs.com/package/@thatgfsj/codeidx) to use these executables.',
-  'Source and build instructions: https://github.com/Thatgfsj/codeidx', '',
+  'Source and build instructions: https://github.com/Thatgfsj-little/codeidx', '',
 ].join('\n'));
 writeFileSync(join(native, 'package.json'), JSON.stringify({
   name: target, version: release.version, description: 'Codeidx native executables for ' + platform,
