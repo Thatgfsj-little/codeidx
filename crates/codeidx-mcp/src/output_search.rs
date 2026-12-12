@@ -104,8 +104,8 @@ pub(crate) fn render_search(
         if meta.truncated_snippets != 0 {
             out.push_str(&format!(" truncated_snippets={}", meta.truncated_snippets));
         }
-        if next_offset.is_some() {
-            out.push_str(&format!(" next_offset={}", next_offset.unwrap()));
+        if let Some(offset) = next_offset {
+            out.push_str(&format!(" next_offset={offset}"));
         }
         out.push('\n');
     }

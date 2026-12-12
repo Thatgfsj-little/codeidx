@@ -88,6 +88,16 @@ impl Job {
     }
 }
 
+impl ProjectManager {
+    /// 服务停止接收请求时唤醒挂载等待者，包括不再轮询的任务。
+    pub fn cancel_pending_mounts(&self) {
+        let roots: Vec<_> = self.jobs.0.lock().unwrap().keys().cloned().collect();
+        for root in roots {
+            self.jobs.cancel_and_then(&root, || ());
+        }
+    }
+}
+
 impl MountJobs {
     pub(crate) fn start<'a>(
         &self,

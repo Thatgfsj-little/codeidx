@@ -30,8 +30,18 @@ pub(crate) fn parse_args<T: DeserializeOwned>(args: &Value) -> Result<T, ToolErr
         .map_err(|e| ToolError::new(format!("invalid arguments: {e}")))
 }
 
-/// mount_project：真挂载（walker 遍历 + rayon 并行解析 + 全量入库）。
 pub fn mount_project(args: &Value) -> Result<ToolPayload, ToolError> {
+    begin_mount(args)?.finish()
+}
+
+pub(crate) struct MountWait {
+    ticket: codeidx_project::MountTicket<'static>,
+    format: OutputFormat,
+    deadline: Instant,
+}
+
+/// 在读取下一条请求前登记到具体代次，等待期间不得再按路径启动挂载。
+pub(crate) fn begin_mount(args: &Value) -> Result<MountWait, ToolError> {
     let format = OutputFormat::parse(args)?;
     let params: MountParams = parse_args(args)?;
     let enable_vector = params.enable_vector.unwrap_or(false);
@@ -41,17 +51,35 @@ pub fn mount_project(args: &Value) -> Result<ToolPayload, ToolError> {
             .unwrap_or(DEFAULT_MOUNT_WAIT_MS)
             .min(MAX_MOUNT_WAIT_MS),
     );
-    let outcome = MANAGER.mount_async(
+    let ticket = MANAGER.begin_mount(
         Path::new(&params.path),
         enable_vector,
         params.auto_sync.unwrap_or(true),
-        budget,
     )?;
-    let report = match outcome {
-        MountOutcome::Mounted(report) => *report,
-        MountOutcome::Mounting(info) => mounting_report(info),
-    };
-    Ok(format.render(&report, || output_status::mount(&report)))
+    Ok(MountWait {
+        ticket,
+        format,
+        deadline: Instant::now() + budget,
+    })
+}
+
+impl MountWait {
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    pub(crate) fn finish(self) -> Result<ToolPayload, ToolError> {
+        let report = match self
+            .ticket
+            .wait(self.deadline.saturating_duration_since(Instant::now()))?
+        {
+            MountOutcome::Mounted(report) => *report,
+            MountOutcome::Mounting(info) => mounting_report(info),
+        };
+        Ok(self
+            .format
+            .render(&report, || output_status::mount(&report)))
+    }
 }
 
 /// mount_project 默认等待预算。
