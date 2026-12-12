@@ -107,7 +107,7 @@ scripts/
 
 没有这个文件时不排除任何额外内容：索引照常全量建立，**是否收窄由你决定**。
 
-### 大仓库挂载：进行中不是失败
+### 大仓库挂载与进度查询
 
 挂载大仓库可能要几分钟，而 MCP 客户端通常对单次工具调用设有超时。为避免模型"一直等、等到报错、回头一看任务其实做完了"，`mount_project` 在后台构建索引，单次调用最多等待 `wait_ms`（默认 30 秒，上限 600 秒）：
 
@@ -119,6 +119,8 @@ scripts/
 ```
 
 收到 `mounting` 后，用同一 `path` 再调一次 `mount_project` 即可继续等待；同一路径只会有一个构建任务，重试**不会**重复建索引。挂载完成前，查询工具会报 `project is still mounting` 并附上进度，不会误报"未挂载"。`list_mounted_projects` 的 `mounting` 字段列出所有进行中的挂载；`unmount_project` 可以取消进行中的挂载。
+
+同一条 stdio 连接可以在等待挂载时发送状态查询和取消请求。客户端需按 JSON-RPC `id` 匹配响应，等待完成后再发送依赖索引的查询。服务按输入顺序登记挂载和处理卸载，同一路径的等待者复用首个请求的配置。取消后，旧请求收到取消错误，可以立即重挂。每个连接同时最多保留 32 个挂载等待请求，达到上限时新增挂载请求会收到重试提示。其他工具仍顺序分发。Linux 和 macOS 可用 `node scripts/bb_mount_concurrency.mjs <codeidx-mcp>` 复测。
 
 阶段依次为 `vector-init`（启用向量时首次加载嵌入模型，可能占十几秒）、`scanning`、`parsing`、`indexing`、`provenance`、`finishing`。
 
