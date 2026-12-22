@@ -104,6 +104,9 @@ cargo build --locked --release --bin codeidx-mcp --bin codeidx-tui
 1	27-32	15.98	"unicorn_marker_fn"	"pub fn unicorn_marker_fn(cfg: &GoldConfig) -> String {…"
 ```
 
+### 下方建议让agent看！
+---
+---
 ### 控制索引范围
 
 挂载默认索引项目内所有受支持语言的源文件，并遵循 `.gitignore`、`.ignore` 与 `.git/info/exclude`；`.git`、`node_modules`、`target`、`build`、`dist`、`.next`、`venv`、`__pycache__`、`.agent-index` 这些目录一律整棵剪枝，超过 512 KB 的文件和含 NUL 的二进制也不入索引。
