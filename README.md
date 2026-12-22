@@ -31,6 +31,20 @@ Codeidx 用 Rust 为项目建立索引。你可以找出跨文件的相关符号
 | **定义和引用** | 查询源码位置时按需启动本机语言服务器 |
 | **按需索引** | 挂载时在内存中建索引，默认监听改动，卸载时释放项目索引并（Linux glibc 上）归还可回收的堆页 |
 
+<a name="benchmark"></a>
+
+## 一个真实仓库的 Token 实测
+
+在同一匿名仓库中关闭向量索引，单次挂载用时 **399 ms**，索引了 **187 个文件、4,821 个符号**。表中只统计 MCP 正文，以 `o200k_base` 实际分词。
+
+| 场景 | 旧版 | 当前紧凑格式 |
+|---|---:|---:|
+| RepoMap，两版均返回 3,847 个符号 | 47,076 | **24,360（省 48.3%）** |
+| 单文件大纲，两版均返回 47 个符号 | 923 | **723（省 21.7%）** |
+| 7 次关键词搜索，共 160 条命中 | 8,312 | **7,231（省 13.0%，仅为此前去重原型样本）** |
+
+本轮在本地 release fork 与未修改基线间进行了三轮 MCP stdio 对比。数据集为 76 个 Rust 文件、约 19.1k 行，向量检索关闭；这是小型回归样本，不替代大仓吞吐、冷缓存或跨平台验收。样本中显式 `dedup_lines: true` 将搜索响应从 fork 默认的 1,360 bytes 降到 1,061 bytes（约少 22%）；路径前缀和深度筛选 RepoMap 输出约 15.9 KB。完整数据和误差范围见 [`docs/benchmark-local.md`](docs/benchmark-local.md)。
+
 <a name="quick-start"></a>
 
 ## 快速开始
@@ -219,37 +233,6 @@ D	controller/relay.go
 
 **快照一致性**：为避免两棵树交叉加锁造成死锁，`compare_trees` 逐棵取快照、取完即释放读锁。代价是两份快照不在同一时刻：若取 B 期间 A 被自动同步改动，结果会混合两个时间点。此时 `snapshot_consistent=false`，`snapshot_note` 说明原因，应重试；compact 也会追加一行同名警告。它不证明磁盘内容与索引实时一致，必要时先手动同步。
 
-### 产物溯源 inspect_artifact
-
-`inspect_artifact` 回答"这个二进制是用哪棵源码树的哪个提交构建的"。它只读打开产物，计算大小、流式 sha256、按魔数识别 ELF / Mach-O / PE，并自行解析 Go 1.18+ 的 buildinfo（`go version`、主模块、`vcs.revision`、`vcs.time`、`vcs.modified`）。再对 `candidates`（最多 32 个目录，无需先挂载）读取 git HEAD 与工作区状态，HEAD 等于 `vcs.revision` 的第一个候选写入 `matched_tree`，命中多个时在 `notes` 中全部列出。工具**不执行产物**，不调用 go 工具链，不访问网络或 docker。产物必须为普通文件；扫描硬上限为 2 GiB，超限时不做哈希或 buildinfo 扫描，`format="unknown"`、`sha256=""`、`found=false`，并在 `notes` 明确说明扫描与 sha256 已跳过（不是空文件的哈希）。哈希、大小与 buildinfo 均取自同一次读取的字节流；这不保证读取期间被原地改写的文件具有原子快照。
-
-```json
-{"artifact_path":"/abs/new-api","candidates":["/abs/trees/baseline","/abs/trees/fixed"],"format":"json"}
-```
-
-匹配仅说明自报提交一致，不证明源码树是产物的实际构建来源。
-
-compact 首行形如 `# inspect_artifact format=elf size=N sha256=<前16位> go=1 go_version="go1.26.10" vcs_revision="<前12位>" vcs_modified="false" matched_tree="/abs/trees/baseline"`，随后每个候选一行 `match\tdirty\thead前12\tpath`（`match` 取 `head`、`none` 或 `no_git`；`dirty` 取 `1`、`0` 或 `?`，`?` 表示候选的 Git 脏状态未知（例如 status 失败或存在隐藏改动的 index 标记）），最后是 `note\t...` 行。JSON 中每个候选另有 `dirty_counts_known` 与 `git_reason`。JSON 给出完整值。
-
-**能证明**：二进制自报的提交与某棵候选树的 HEAD 一致，即该产物声称由这个提交构建。
-
-**不能证明**：
-
-- `vcs.modified=true`：构建时工作区有未提交改动，HEAD 匹配不代表源码逐字节一致；
-- 候选树自身 dirty：HEAD 相同，但当前工作区内容已经偏离该提交；
-- `-buildvcs=false` 或在无 `.git` 的目录中构建：没有 `vcs.revision`，此时 `matched_tree` 恒为空串，工具不做任何猜测匹配，只能比对依赖或做可复现构建；
-- 构建参数不同（`-ldflags`、`-tags`、`CGO_ENABLED`、工具链版本）：同一提交也会得到不同的二进制；
-- buildinfo 是二进制自报信息，可以被篡改，它不是签名。每次匹配都会在 `notes` 固定提示此风险，建议通过可复现构建和 sha256 再确认。畸形或重复的 `vcs.revision` 设置会被忽略并说明原因，禁止拿多余字段或无效哈希匹配候选。
-
-旧版（Go 1.17 及更早）的指针式 buildinfo 不解析，会在 `notes` 中报告 `legacy buildinfo format not supported`。
-
-需要逐字节确认时，推荐按以下流程手工比对：
-
-1. **取产物（由用户完成）**：例如 `docker cp <容器>:/app/new-api ./new-api`。本工具不访问容器。
-2. **定位候选**：用 `inspect_artifact` 找到 `matched_tree`，确认 `vcs_modified="false"` 且该候选的 dirty 为 `0`（不是 `?`——`?` 表示读不到脏状态，不能当作干净；工具会在 `notes` 中单独提示）。
-3. **同参数重建**：在该候选树上使用相同 Go 版本（`go_version`）、`-trimpath`、相同 `-ldflags` / `-tags` / `CGO_ENABLED` / `GOOS` / `GOARCH` 重新构建。可用 `go version -m` 查看原产物记录的 build 设置。
-4. **sha256 对比**：再次调用 `inspect_artifact`，或执行 `sha256sum`，比较两个产物的 `sha256`。相同才说明逐字节一致；不同则说明构建参数或源码仍有差异。
-
 <a name="terminal"></a>
 
 ## 终端界面
@@ -272,19 +255,6 @@ src/main.rs    4–6   —
 src/main.rs    7–12  main
 ```
 
-<a name="benchmark"></a>
-
-## 一个真实仓库的 Token 实测
-
-在同一匿名仓库中关闭向量索引，单次挂载用时 **399 ms**，索引了 **187 个文件、4,821 个符号**。表中只统计 MCP 正文，以 `o200k_base` 实际分词。
-
-| 场景 | 旧版 | 当前紧凑格式 |
-|---|---:|---:|
-| RepoMap，两版均返回 3,847 个符号 | 47,076 | **24,360（省 48.3%）** |
-| 单文件大纲，两版均返回 47 个符号 | 923 | **723（省 21.7%）** |
-| 7 次关键词搜索，共 160 条命中 | 8,312 | **7,231（省 13.0%，仅为此前去重原型样本）** |
-
-本轮在本地 release fork 与未修改基线间进行了三轮 MCP stdio 对比。数据集为 76 个 Rust 文件、约 19.1k 行，向量检索关闭；这是小型回归样本，不替代大仓吞吐、冷缓存或跨平台验收。样本中显式 `dedup_lines: true` 将搜索响应从 fork 默认的 1,360 bytes 降到 1,061 bytes（约少 22%）；路径前缀和深度筛选 RepoMap 输出约 15.9 KB。完整数据和误差范围见 [`docs/benchmark-local.md`](docs/benchmark-local.md)。
 
 <a name="languages"></a>
 
